@@ -5,6 +5,7 @@ use crate::error::AgResult;
 use crate::io::CogReader;
 use crate::pixel::{ImageData, PixelData};
 use ndarray::{Array2, Array3, Axis};
+use std::ops::RangeInclusive;
 
 /// How a statistics set was obtained; embedded or sampled values may be approximate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,7 +43,27 @@ impl Histogram {
             return self.min;
         }
         let target = (percentile / 100.0) * total as f64;
-        let bin_w = (self.max - self.min) / self.counts.len() as f64;
+        let bins = self.counts.len();
+        let span = self.max - self.min;
+        let interpolate = |position: f64| {
+            if self.min < 0.0
+                && self.max > 0.0
+                && !(span * span).is_finite()
+                && self.min.is_finite()
+                && self.max.is_finite()
+            {
+                interpolate_wide(self.min..=self.max, bins, position)
+            } else if span.is_finite() {
+                let fraction = (position / bins as f64).clamp(0.0, 1.0);
+                if fraction <= 0.5 {
+                    self.min + fraction * span
+                } else {
+                    self.max - (1.0 - fraction) * span
+                }
+            } else {
+                self.min + position * (span / bins as f64)
+            }
+        };
         if percentile == 100.0 {
             // Distinct integer totals can round to the same f64 near u64::MAX.
             // Locate the endpoint without losing a small final nonempty bin.
@@ -50,7 +71,7 @@ impl Histogram {
                 .counts
                 .iter()
                 .rposition(|&count| count != 0)
-                .map_or(self.min, |i| self.min + (i + 1) as f64 * bin_w);
+                .map_or(self.min, |i| interpolate((i + 1) as f64));
         }
         let mut cumulative_count = 0u128;
         for (i, &c) in self.counts.iter().enumerate() {
@@ -62,7 +83,7 @@ impl Histogram {
                 } else {
                     (target - cumulative_count as f64) / c as f64
                 };
-                return self.min + (i as f64 + into) * bin_w;
+                return interpolate(i as f64 + into);
             }
             cumulative_count = next;
         }
@@ -139,24 +160,104 @@ fn band_stats<T: Copy + Into<f64>>(
         .collect()
 }
 
+#[derive(Default)]
+struct Moments {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Moments {
+    fn push(&mut self, value: f64) {
+        self.count += 1;
+        let delta = value - self.mean;
+        self.mean += delta / self.count as f64;
+        self.m2 += delta * (value - self.mean);
+    }
+
+    fn stddev(&self) -> f64 {
+        (self.m2 / self.count as f64).max(0.0).sqrt()
+    }
+}
+
+fn count_sample(counts: &mut [u64], position: f64) {
+    let bins = counts.len();
+    let bin = (position * bins as f64) as usize;
+    counts[bin.min(bins - 1)] += 1;
+}
+
+fn sum_weight(count: u128) -> f64 {
+    0.5 / count.next_power_of_two() as f64
+}
+
+fn addition_error(left: f64, right: f64, sum: f64) -> f64 {
+    if left.abs() >= right.abs() {
+        (left - sum) + right
+    } else {
+        (right - sum) + left
+    }
+}
+
+struct WeightedEdge {
+    sum: f64,
+    product_error: f64,
+    sum_error: f64,
+    weight: f64,
+}
+
+impl WeightedEdge {
+    fn new(bounds: RangeInclusive<f64>, bins: usize, position: f64) -> Self {
+        let (min, max) = bounds.into_inner();
+        let weight = sum_weight(bins as u128);
+        let bins = bins as f64;
+        let left = (bins - position) * weight;
+        let right = position * weight;
+        let lower = min * left;
+        let upper = max * right;
+        let sum = lower + upper;
+        Self {
+            sum,
+            product_error: min.mul_add(left, -lower) + max.mul_add(right, -upper),
+            sum_error: addition_error(lower, upper, sum),
+            weight: bins * weight,
+        }
+    }
+
+    fn is_above(&self, sample: f64) -> bool {
+        if self.sum == 0.0 && self.product_error == 0.0 && self.sum_error == 0.0 {
+            return sample < 0.0;
+        }
+        let difference = (-sample).mul_add(self.weight, self.sum) + self.product_error;
+        difference + self.sum_error > 0.0
+    }
+}
+
+fn interpolate_wide(bounds: RangeInclusive<f64>, bins: usize, position: f64) -> f64 {
+    let min = *bounds.start();
+    let max = *bounds.end();
+    if position <= 0.0 {
+        return min;
+    }
+    if position >= bins as f64 {
+        return max;
+    }
+    let edge = WeightedEdge::new(bounds, bins, position);
+    ((edge.sum + (edge.product_error + edge.sum_error)) / edge.weight).clamp(min, max)
+}
+
 fn summarize_band<Samples: Iterator<Item = f64>>(
     bins: usize,
     valid_samples: impl Fn() -> Samples,
 ) -> BandStats {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
-    let mut mean = 0.0_f64;
-    let mut m2 = 0.0_f64;
-    let mut count = 0_u64;
+    let mut moments = Moments::default();
     for v in valid_samples() {
         min = min.min(v);
         max = max.max(v);
-        count += 1;
-        let delta = v - mean;
-        mean += delta / count as f64;
-        m2 += delta * (v - mean);
+        moments.push(v);
     }
-    if count == 0 {
+    if moments.count == 0 {
         return BandStats {
             min: 0.0,
             max: 1.0,
@@ -169,14 +270,60 @@ fn summarize_band<Samples: Iterator<Item = f64>>(
             },
         };
     }
-    let var = m2 / count as f64;
-    let stddev = var.max(0.0).sqrt();
     let mut counts = vec![0u64; bins];
-    let span = (max - min).max(1e-12);
-    for v in valid_samples() {
-        let idx = (((v - min) / span) * bins as f64) as usize;
-        counts[idx.min(bins - 1)] += 1;
-    }
+    let span = max - min;
+    // A rounded mean can hide an overflowing square even when m2 is finite.
+    let (mean, stddev) = if (span * span).is_finite()
+        && moments.mean.is_finite()
+        && moments.m2.is_finite()
+    {
+        let span = span.max(1e-12);
+        for v in valid_samples() {
+            count_sample(&mut counts, (v - min) / span);
+        }
+        (moments.mean, moments.stddev())
+    } else {
+        let crosses_zero = min < 0.0 && max > 0.0;
+        let factor = if span.is_finite() { 1.0 } else { 0.5 };
+        let hist_min = min * factor;
+        let hist_span = (max * factor - hist_min).max(1e-12);
+        let center = 0.0_f64.clamp(min, max);
+        let scale = (max - center).max(center - min);
+        let weight = sum_weight(u128::from(moments.count));
+        let mut scaled = Moments::default();
+        let mut sum = 0.0_f64;
+        let mut correction = 0.0;
+        let mut tiny_sum = 0.0;
+        for v in valid_samples() {
+            let position = (v * factor - hist_min) / hist_span;
+            if crosses_zero {
+                let edge = (position * bins as f64).round() as usize;
+                let bin = match edge {
+                    0 => 0,
+                    edge if edge >= bins => bins - 1,
+                    edge if WeightedEdge::new(min..=max, bins, edge as f64).is_above(v) => edge - 1,
+                    edge => edge,
+                };
+                counts[bin] += 1;
+            } else {
+                count_sample(&mut counts, position);
+            }
+            let centered = v - center;
+            scaled.push(centered / scale);
+            let sample = centered * weight;
+            if sample.abs() < f64::MIN_POSITIVE {
+                tiny_sum += centered;
+            } else {
+                let next = sum + sample;
+                correction += addition_error(sum, sample, next);
+                sum = next;
+            }
+        }
+        let count = scaled.count as f64;
+        let mean = (sum + correction) / (count * weight) + tiny_sum / count + center;
+        let normalized_stddev = scaled.stddev().min(1.0);
+        (mean.clamp(min, max), normalized_stddev * scale)
+    };
     BandStats {
         min,
         max,
@@ -256,8 +403,15 @@ pub fn parse_embedded_stats(
             .or_else(|| min_sample_values.and_then(|s| s.get(b)).map(|&x| x as f64))?;
         let max = get("STATISTICS_MAXIMUM", b)
             .or_else(|| max_sample_values.and_then(|s| s.get(b)).map(|&x| x as f64))?;
-        let mean = get("STATISTICS_MEAN", b).unwrap_or((min + max) / 2.0);
-        let stddev = get("STATISTICS_STDDEV", b).unwrap_or((max - min) / 4.0);
+        let mean = get("STATISTICS_MEAN", b).unwrap_or_else(|| min.midpoint(max));
+        let stddev = get("STATISTICS_STDDEV", b).unwrap_or_else(|| {
+            let span = max - min;
+            if span.is_infinite() {
+                max * 0.25 - min * 0.25
+            } else {
+                span * 0.25
+            }
+        });
         let histogram = {
             let hist_min = get("STATISTICS_HISTOMIN", b).unwrap_or(min);
             let hist_max = get("STATISTICS_HISTOMAX", b).unwrap_or(max);
@@ -413,6 +567,61 @@ mod tests {
     }
 
     #[test]
+    fn quantile_interpolates_when_the_span_overflows() {
+        let bound = f64::MAX;
+        for (counts, expected) in [
+            (vec![1, 1], [-1.0, 0.0, 1.0]),
+            (vec![u64::MAX, u64::MAX, 1, 0], [-1.0, -0.5, 0.5]),
+        ] {
+            let histogram = Histogram {
+                min: -bound,
+                max: bound,
+                counts,
+            };
+            for (percentile, expected) in [0.0, 50.0, 100.0].into_iter().zip(expected) {
+                let actual = histogram.quantile(percentile) / bound;
+                assert!(
+                    (actual - expected).abs() <= f64::EPSILON,
+                    "p{percentile}: expected {expected} × f64::MAX, got {actual} × f64::MAX"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quantile_returns_the_upper_endpoint_without_rounding_overflow() {
+        let histogram = Histogram {
+            min: 3.0 * 2.0_f64.powi(970),
+            max: f64::MAX,
+            counts: vec![1],
+        };
+        assert_eq!(histogram.quantile(100.0), f64::MAX);
+    }
+
+    #[test]
+    fn quantile_interpolates_a_zero_edge_between_asymmetric_extremes() {
+        for bound in [f64::MAX, 1e200] {
+            let histogram = Histogram {
+                min: -bound,
+                max: bound * 0.5,
+                counts: vec![0, 1, 0],
+            };
+            assert_eq!(histogram.quantile(100.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn quantile_retains_the_residual_between_extreme_endpoints() {
+        let bound = 2.0_f64.powi(800);
+        let histogram = Histogram {
+            min: -bound.next_up(),
+            max: (1.5 * bound).next_up().next_up(),
+            counts: vec![0, 1, 0, 0, 0],
+        };
+        assert_eq!(histogram.quantile(100.0), 2.0_f64.powi(748) / 5.0);
+    }
+
+    #[test]
     fn quantile_handles_embedded_counts_beyond_u64() {
         let xml = r#"<GDALMetadata>
 <Item name="STATISTICS_MINIMUM" sample="0">0</Item>
@@ -489,6 +698,160 @@ mod tests {
         let s = band_stats_from_f64(&arr, Some(0.0), 4);
         assert_eq!(s[0].min, 0.0);
         assert_eq!(s[0].max, 1.0);
+        assert_eq!((s[0].mean, s[0].stddev), (0.0, 0.0));
+        assert_eq!(s[0].histogram.counts, [0; 4]);
+    }
+
+    #[test]
+    fn band_stats_from_f64_handles_opposite_extremes_in_both_orders() {
+        for bound in [1e308, f64::MAX] {
+            let samples = ndarray::array![[[-bound, bound]], [[bound, -bound]]];
+            for band in band_stats_from_f64(&samples, None, 2) {
+                assert_eq!((band.min, band.max, band.mean), (-bound, bound, 0.0));
+                assert_eq!(band.stddev, bound);
+                assert_eq!(band.histogram.counts, [1, 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn band_stats_from_f64_cancels_balanced_extremes_in_the_mean() {
+        let max = f64::MAX;
+        let samples = ndarray::array![
+            [[max, max, -max, -max, max, -max]],
+            [[-max, -max, max, max, -max, max]]
+        ];
+        for band in band_stats_from_f64(&samples, None, 2) {
+            assert_eq!(band.mean, 0.0);
+            assert!((band.stddev / max - 1.0).abs() <= f64::EPSILON);
+            assert_eq!(band.histogram.counts, [3, 3]);
+        }
+    }
+
+    #[test]
+    fn band_stats_from_f64_retains_the_mean_when_extremes_cancel() {
+        let unit = 2.0_f64.powi(1000);
+        let tiny = f64::from_bits(1);
+        let samples = ndarray::array![
+            [[3.0 * unit, -unit, -2.0 * unit]],
+            [[-2.0 * unit, -unit, 3.0 * unit]],
+            [[1e308, 1.0, -1e308]],
+            [[-1e308, 1.0, 1e308]],
+            [[1e200, -1e200, 1e-200]],
+            [[1e-200, -1e200, 1e200]],
+            [[1e200, -1e200, 3.0 * tiny]],
+            [[-3.0 * tiny, 1e200, -1e200]]
+        ];
+        let means: Vec<_> = band_stats_from_f64(&samples, None, 2)
+            .into_iter()
+            .map(|band| band.mean)
+            .collect();
+        assert_eq!(
+            means,
+            [
+                0.0,
+                0.0,
+                1.0 / 3.0,
+                1.0 / 3.0,
+                1e-200 / 3.0,
+                1e-200 / 3.0,
+                tiny,
+                -tiny
+            ]
+        );
+    }
+
+    #[test]
+    fn band_stats_from_f64_bins_near_zero_when_moments_overflow() {
+        for max in [f64::MAX, 1e200] {
+            for (min, upper, expected) in [
+                (-max, max, vec![2, 1]),
+                (-max * 0.5, max, vec![2, 0, 1]),
+                (-max, max * 0.5, vec![1, 1, 1]),
+            ] {
+                let samples = ndarray::array![[[min, -1.0, upper]]];
+                let band = &band_stats_from_f64(&samples, None, expected.len())[0];
+                assert_eq!(band.histogram.counts, expected);
+                assert!(band.histogram.quantile(50.0) < 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn band_stats_from_f64_bins_against_unrounded_extreme_edges() {
+        let bound = 2.0_f64.powi(600);
+        let samples = ndarray::array![[[-bound, -0.8 * bound, bound]]];
+        let stats = band_stats_from_f64(&samples, None, 10);
+        assert_eq!(stats[0].histogram.counts, [2, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+        let bound = 2.0_f64.powi(800);
+        let samples = ndarray::array![[[-bound.next_up(), 0.0, (1.5 * bound).next_up().next_up()]]];
+        let stats = band_stats_from_f64(&samples, None, 5);
+        assert_eq!(stats[0].histogram.counts, [1, 1, 0, 0, 1]);
+
+        let samples = ndarray::array![[[-bound, -f64::from_bits(1), bound]]];
+        let stats = band_stats_from_f64(&samples, None, 2);
+        assert_eq!(stats[0].histogram.counts, [2, 1]);
+
+        let bound = ((1_u64 << 50) + 1) as f64 * 2.0_f64.powi(550);
+        let samples = ndarray::array![[[-5.0 * bound, -3.0 * bound, 1e-200]]];
+        let stats = band_stats_from_f64(&samples, None, 5);
+        assert_eq!(stats[0].histogram.counts, [1, 1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn band_stats_from_f64_recovers_overflowing_second_moments() {
+        for (max, repeats) in [(1e200, 1), (1e154, 4)] {
+            let values = [0.0, max].repeat(repeats);
+            let samples = Array3::from_shape_vec((1, 1, values.len()), values)
+                .expect("the row width matches the value count");
+            let band = &band_stats_from_f64(&samples, None, 2)[0];
+            let expected = max * 0.5;
+            assert!((band.mean / expected - 1.0).abs() <= f64::EPSILON);
+            assert!(
+                (band.stddev / expected - 1.0).abs() <= f64::EPSILON,
+                "expected stddev {expected:e}, got {:e}",
+                band.stddev
+            );
+            assert_eq!(band.histogram.counts, [repeats as u64; 2]);
+        }
+    }
+
+    #[test]
+    fn band_stats_from_f64_preserves_extreme_constants() {
+        let max = f64::MAX;
+        let samples = ndarray::array![[[max, max]], [[-max, -max]]];
+        for (band, value) in band_stats_from_f64(&samples, None, 2)
+            .iter()
+            .zip([max, -max])
+        {
+            assert_eq!(
+                (band.min, band.max, band.mean, band.stddev),
+                (value, value, value, 0.0)
+            );
+            assert_eq!(band.histogram.counts, [2, 0]);
+        }
+    }
+
+    #[test]
+    fn variance_retains_adjacent_values_near_the_f64_limit() {
+        let max = f64::MAX;
+        let adjacent = max.next_down();
+        let samples = ndarray::array![
+            [[max, adjacent]],
+            [[adjacent, max]],
+            [[-max, -adjacent]],
+            [[-adjacent, -max]]
+        ];
+        let expected = (max - adjacent) * 0.5;
+        for (band, mean) in band_stats_from_f64(&samples, None, 2)
+            .iter()
+            .zip([adjacent, adjacent, -adjacent, -adjacent])
+        {
+            assert_eq!(band.mean, mean);
+            assert_eq!(band.stddev, expected);
+            assert_eq!(band.histogram.counts, [1, 1]);
+        }
     }
 
     #[test]
@@ -570,6 +933,34 @@ mod tests {
     }
 
     #[test]
+    fn masked_stats_retain_valid_strided_extremes() {
+        use ndarray::{array, s};
+
+        let bound = f64::MAX;
+        let pixels = array![[
+            [-bound, bound / 2.0, f64::NAN],
+            [bound, bound, -bound / 2.0]
+        ]]
+        .permuted_axes([0, 2, 1]);
+        let mask = array![[true, false], [true, true], [true, true]].slice_move(s![..;-1, ..]);
+        let image = ImageData {
+            pixels: PixelData::F64(pixels),
+            mask: Some(mask),
+            bbox: crate::bounds::Bbox::new(0.0, 0.0, 2.0, 3.0),
+            crs: crate::crs::Crs::epsg(4326),
+            transform: crate::bounds::GeoTransform::from_gdal(&[0.0, 1.0, 0.0, 3.0, 0.0, -1.0]),
+            nodata: Some(bound / 2.0),
+        };
+        let band = &band_stats_from_image(&image, 4)[0];
+        assert_eq!((band.min, band.max), (-bound, bound));
+        assert!((band.mean / bound - 1.0 / 3.0).abs() <= f64::EPSILON);
+        assert!((band.stddev / bound - (8.0_f64 / 9.0).sqrt()).abs() <= f64::EPSILON);
+        assert_eq!(band.histogram.counts, [1, 0, 0, 2]);
+        assert_eq!(image.pixels.as_f64()[[0, 2, 1]], -bound / 2.0);
+        assert!(!image.mask.as_ref().expect("the image includes a mask")[[2, 1]]);
+    }
+
+    #[test]
     fn variance_retains_small_spread_at_large_offset() {
         let arr = Array3::from_shape_vec((1, 1, 3), vec![1e12, 1e12 + 2.0, 1e12 + 4.0]).unwrap();
         let s = band_stats_from_f64(&arr, None, 4);
@@ -594,6 +985,26 @@ mod tests {
         assert_eq!(s.bands[1].min, 74.0);
         // band 1 has no MEAN tag → midpoint fallback
         assert!((s.bands[1].mean - (74.0 + 2213.0) / 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn embedded_stats_infer_extreme_fields_and_keep_explicit_values() {
+        let xml = r#"<GDALMetadata>
+<Item name="STATISTICS_MINIMUM" sample="0">-1e308</Item>
+<Item name="STATISTICS_MAXIMUM" sample="0">1e308</Item>
+<Item name="STATISTICS_MINIMUM" sample="1">1e308</Item>
+<Item name="STATISTICS_MAXIMUM" sample="1">1.5e308</Item>
+<Item name="STATISTICS_MINIMUM" sample="2">-1e308</Item>
+<Item name="STATISTICS_MAXIMUM" sample="2">1e308</Item>
+<Item name="STATISTICS_MEAN" sample="2">4</Item>
+<Item name="STATISTICS_STDDEV" sample="2">8</Item>
+</GDALMetadata>"#;
+        let stats = parse_embedded_stats(Some(xml), None, None, 3)
+            .expect("all three bands have embedded bounds");
+        assert_eq!(stats.provenance, Provenance::Embedded);
+        assert_eq!((stats.bands[0].mean, stats.bands[0].stddev), (0.0, 5e307));
+        assert_eq!(stats.bands[1].mean, 1.25e308);
+        assert_eq!((stats.bands[2].mean, stats.bands[2].stddev), (4.0, 8.0));
     }
 
     #[test]

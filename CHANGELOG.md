@@ -28,11 +28,21 @@ called out explicitly under a **⚠️ BREAKING** marker.
   method has been removed.
 - `CogReader::read_window` returns an owned `ImageData`. `Tiler::warp_tile`
   and `warp_tile_with_options` return `Option<ImageData>`. `compile_cached`
-  returns a cheaply cloneable `CompiledTileStyle`.
+  moved from `style::params` to `style::tile_style` and returns a cheaply
+  cloneable `CompiledTileStyle` by value.
 - Pass `BlockCache` directly to reader and mosaic builders. Clone the handle
   to share one cache across readers. `MosaicTiler::block_cache`,
   `CogReader::cpu_limiter` and `CogReader::work_budget` return references.
   Construct block keys with `BlockKey::new` and read the source ID with `source()`.
+- `Resampling::sample_masked`, `Resampling::sample_average`,
+  `Resampling::sample_average_polygon`, and `Resampling::sample_mode` take
+  `&BandView` in place of separate data and mask arguments. Construct `band`
+  with `BandView::try_new(values.view(), mask.view())?` and pass `&band` as in
+  `Resampling::Nearest.sample_masked(&band, col, row, fill)`.
+  The constructor returns `AgError::Warp` if the shapes differ.
+- `BlockCache::try_get_with` returns `Result<Arc<DecodedBlock>, Arc<AgError>>`.
+  The shared error keeps its original variant and any underlying source. Use
+  `matches!(err.as_ref(), AgError::Io(_))` to check for an I/O error.
 
 ### Fixed
 

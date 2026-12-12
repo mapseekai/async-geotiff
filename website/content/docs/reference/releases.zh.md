@@ -52,5 +52,43 @@ cargo +stable publish --locked
 ## 从 0.13 升级到 0.14 {#migration}
 
 - **模块导出：** 从 `async_geotiff::io` 导入 `CogReader`、`CogReaderBuilder` 与 `ReaderConfig`，从 `async_geotiff::render` 导入 `render` 与 `CompiledTileStyle`（`io::cog` 和 `render::pipeline` 已改为私有）。
-- **所有权与缓存句柄：** `CogReader::read_window` 返回独占 `ImageData`，`Tiler::warp_tile` / `warp_tile_with_options` 返回 `Option<ImageData>`，`compile_cached` 返回 `CompiledTileStyle`。直接传入 `BlockCache` 并通过克隆在多个 reader 间共享。
+- **所有权与缓存句柄。** `CogReader::read_window` 返回独占 `ImageData`。
+  `Tiler::warp_tile` 和 `Tiler::warp_tile_with_options` 返回 `Option<ImageData>`。
+  `compile_cached` 从 `style::params` 移至 `style::tile_style`，按值返回 `CompiledTileStyle`。
+  直接传入 `BlockCache`，并通过克隆在多个 reader 间共享。
 - **MosaicJSON 解析：** 使用 `json.parse::<MosaicJsonSource>()`（`FromStr`）替代已移除的固有方法 `MosaicJsonSource::from_str`。
+
+### 带掩膜的重采样 {#masked-resampling}
+
+`Resampling::sample_masked`、`Resampling::sample_average`、
+`Resampling::sample_average_polygon` 和 `Resampling::sample_mode` 改为接收一个 `&BandView`，
+以替代分别传入的数值数组与掩膜。每个波段用 `BandView::try_new` 构造一次视图。
+数值数组与掩膜的行数或列数不一致时，构造函数返回 `AgError::Warp`。
+波段没有掩膜时，使用 `BandView::unmasked(values.view())`。
+
+```rust
+use async_geotiff::warp::resampler::{BandView, Resampling};
+
+let band = BandView::try_new(values.view(), mask.view())?;
+let value = Resampling::Nearest.sample_masked(&band, col, row, fill);
+```
+
+### 块缓存错误 {#block-cache-errors}
+
+`BlockCache::try_get_with` 返回 `Result<Arc<DecodedBlock>, Arc<AgError>>`。
+等待同一次初始化的并发调用方共享原始错误，原有的错误来源也会保留。
+用 `err.as_ref()` 匹配错误变体。如果要用 `?` 向上传递共享错误，
+将外层函数的错误类型改为 `Arc<AgError>`。
+
+```rust
+use async_geotiff::error::AgError;
+
+let block = cache
+    .try_get_with(key, init)
+    .await
+    .inspect_err(|err| {
+        if let AgError::Io(cause) = err.as_ref() {
+            eprintln!("Could not read block. {cause}");
+        }
+    })?;
+```
