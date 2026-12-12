@@ -5,6 +5,7 @@ use crate::error::AgResult;
 use crate::io::CogReader;
 use crate::pixel::{ImageData, PixelData};
 use ndarray::{Array2, Array3, Axis};
+use std::ops::RangeInclusive;
 
 /// How a statistics set was obtained; embedded or sampled values may be approximate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,7 +43,27 @@ impl Histogram {
             return self.min;
         }
         let target = (percentile / 100.0) * total as f64;
-        let bin_w = (self.max - self.min) / self.counts.len() as f64;
+        let bins = self.counts.len();
+        let span = self.max - self.min;
+        let interpolate = |position: f64| {
+            if self.min < 0.0
+                && self.max > 0.0
+                && !(span * span).is_finite()
+                && self.min.is_finite()
+                && self.max.is_finite()
+            {
+                interpolate_wide(self.min..=self.max, bins, position)
+            } else if span.is_finite() {
+                let fraction = (position / bins as f64).clamp(0.0, 1.0);
+                if fraction <= 0.5 {
+                    self.min + fraction * span
+                } else {
+                    self.max - (1.0 - fraction) * span
+                }
+            } else {
+                self.min + position * (span / bins as f64)
+            }
+        };
         if percentile == 100.0 {
             // Distinct integer totals can round to the same f64 near u64::MAX.
             // Locate the endpoint without losing a small final nonempty bin.
@@ -50,7 +71,7 @@ impl Histogram {
                 .counts
                 .iter()
                 .rposition(|&count| count != 0)
-                .map_or(self.min, |i| self.min + (i + 1) as f64 * bin_w);
+                .map_or(self.min, |i| interpolate((i + 1) as f64));
         }
         let mut cumulative_count = 0u128;
         for (i, &c) in self.counts.iter().enumerate() {
@@ -62,7 +83,7 @@ impl Histogram {
                 } else {
                     (target - cumulative_count as f64) / c as f64
                 };
-                return self.min + (i as f64 + into) * bin_w;
+                return interpolate(i as f64 + into);
             }
             cumulative_count = next;
         }
@@ -139,24 +160,104 @@ fn band_stats<T: Copy + Into<f64>>(
         .collect()
 }
 
+#[derive(Default)]
+struct Moments {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Moments {
+    fn push(&mut self, value: f64) {
+        self.count += 1;
+        let delta = value - self.mean;
+        self.mean += delta / self.count as f64;
+        self.m2 += delta * (value - self.mean);
+    }
+
+    fn stddev(&self) -> f64 {
+        (self.m2 / self.count as f64).max(0.0).sqrt()
+    }
+}
+
+fn count_sample(counts: &mut [u64], position: f64) {
+    let bins = counts.len();
+    let bin = (position * bins as f64) as usize;
+    counts[bin.min(bins - 1)] += 1;
+}
+
+fn sum_weight(count: u128) -> f64 {
+    0.5 / count.next_power_of_two() as f64
+}
+
+fn addition_error(left: f64, right: f64, sum: f64) -> f64 {
+    if left.abs() >= right.abs() {
+        (left - sum) + right
+    } else {
+        (right - sum) + left
+    }
+}
+
+struct WeightedEdge {
+    sum: f64,
+    product_error: f64,
+    sum_error: f64,
+    weight: f64,
+}
+
+impl WeightedEdge {
+    fn new(bounds: RangeInclusive<f64>, bins: usize, position: f64) -> Self {
+        let (min, max) = bounds.into_inner();
+        let weight = sum_weight(bins as u128);
+        let bins = bins as f64;
+        let left = (bins - position) * weight;
+        let right = position * weight;
+        let lower = min * left;
+        let upper = max * right;
+        let sum = lower + upper;
+        Self {
+            sum,
+            product_error: min.mul_add(left, -lower) + max.mul_add(right, -upper),
+            sum_error: addition_error(lower, upper, sum),
+            weight: bins * weight,
+        }
+    }
+
+    fn is_above(&self, sample: f64) -> bool {
+        if self.sum == 0.0 && self.product_error == 0.0 && self.sum_error == 0.0 {
+            return sample < 0.0;
+        }
+        let difference = (-sample).mul_add(self.weight, self.sum) + self.product_error;
+        difference + self.sum_error > 0.0
+    }
+}
+
+fn interpolate_wide(bounds: RangeInclusive<f64>, bins: usize, position: f64) -> f64 {
+    let min = *bounds.start();
+    let max = *bounds.end();
+    if position <= 0.0 {
+        return min;
+    }
+    if position >= bins as f64 {
+        return max;
+    }
+    let edge = WeightedEdge::new(bounds, bins, position);
+    ((edge.sum + (edge.product_error + edge.sum_error)) / edge.weight).clamp(min, max)
+}
+
 fn summarize_band<Samples: Iterator<Item = f64>>(
     bins: usize,
     valid_samples: impl Fn() -> Samples,
 ) -> BandStats {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
-    let mut mean = 0.0_f64;
-    let mut m2 = 0.0_f64;
-    let mut count = 0_u64;
+    let mut moments = Moments::default();
     for v in valid_samples() {
         min = min.min(v);
         max = max.max(v);
-        count += 1;
-        let delta = v - mean;
-        mean += delta / count as f64;
-        m2 += delta * (v - mean);
+        moments.push(v);
     }
-    if count == 0 {
+    if moments.count == 0 {
         return BandStats {
             min: 0.0,
             max: 1.0,
@@ -169,14 +270,60 @@ fn summarize_band<Samples: Iterator<Item = f64>>(
             },
         };
     }
-    let var = m2 / count as f64;
-    let stddev = var.max(0.0).sqrt();
     let mut counts = vec![0u64; bins];
-    let span = (max - min).max(1e-12);
-    for v in valid_samples() {
-        let idx = (((v - min) / span) * bins as f64) as usize;
-        counts[idx.min(bins - 1)] += 1;
-    }
+    let span = max - min;
+    // A rounded mean can hide an overflowing square even when m2 is finite.
+    let (mean, stddev) = if (span * span).is_finite()
+        && moments.mean.is_finite()
+        && moments.m2.is_finite()
+    {
+        let span = span.max(1e-12);
+        for v in valid_samples() {
+            count_sample(&mut counts, (v - min) / span);
+        }
+        (moments.mean, moments.stddev())
+    } else {
+        let crosses_zero = min < 0.0 && max > 0.0;
+        let factor = if span.is_finite() { 1.0 } else { 0.5 };
+        let hist_min = min * factor;
+        let hist_span = (max * factor - hist_min).max(1e-12);
+        let center = 0.0_f64.clamp(min, max);
+        let scale = (max - center).max(center - min);
+        let weight = sum_weight(u128::from(moments.count));
+        let mut scaled = Moments::default();
+        let mut sum = 0.0_f64;
+        let mut correction = 0.0;
+        let mut tiny_sum = 0.0;
+        for v in valid_samples() {
+            let position = (v * factor - hist_min) / hist_span;
+            if crosses_zero {
+                let edge = (position * bins as f64).round() as usize;
+                let bin = match edge {
+                    0 => 0,
+                    edge if edge >= bins => bins - 1,
+                    edge if WeightedEdge::new(min..=max, bins, edge as f64).is_above(v) => edge - 1,
+                    edge => edge,
+                };
+                counts[bin] += 1;
+            } else {
+                count_sample(&mut counts, position);
+            }
+            let centered = v - center;
+            scaled.push(centered / scale);
+            let sample = centered * weight;
+            if sample.abs() < f64::MIN_POSITIVE {
+                tiny_sum += centered;
+            } else {
+                let next = sum + sample;
+                correction += addition_error(sum, sample, next);
+                sum = next;
+            }
+        }
+        let count = scaled.count as f64;
+        let mean = (sum + correction) / (count * weight) + tiny_sum / count + center;
+        let normalized_stddev = scaled.stddev().min(1.0);
+        (mean.clamp(min, max), normalized_stddev * scale)
+    };
     BandStats {
         min,
         max,
@@ -256,8 +403,15 @@ pub fn parse_embedded_stats(
             .or_else(|| min_sample_values.and_then(|s| s.get(b)).map(|&x| x as f64))?;
         let max = get("STATISTICS_MAXIMUM", b)
             .or_else(|| max_sample_values.and_then(|s| s.get(b)).map(|&x| x as f64))?;
-        let mean = get("STATISTICS_MEAN", b).unwrap_or((min + max) / 2.0);
-        let stddev = get("STATISTICS_STDDEV", b).unwrap_or((max - min) / 4.0);
+        let mean = get("STATISTICS_MEAN", b).unwrap_or_else(|| min.midpoint(max));
+        let stddev = get("STATISTICS_STDDEV", b).unwrap_or_else(|| {
+            let span = max - min;
+            if span.is_infinite() {
+                max * 0.25 - min * 0.25
+            } else {
+                span * 0.25
+            }
+        });
         let histogram = {
             let hist_min = get("STATISTICS_HISTOMIN", b).unwrap_or(min);
             let hist_max = get("STATISTICS_HISTOMAX", b).unwrap_or(max);
