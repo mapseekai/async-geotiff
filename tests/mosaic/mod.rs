@@ -4,6 +4,7 @@ mod fixtures;
 
 use async_geotiff::{
     bounds::Bbox,
+    request::RequestOptions,
     style::TileStyle,
     tms::{TileCoord, TileMatrixSet},
     work_budget::WorkBudget,
@@ -11,6 +12,7 @@ use async_geotiff::{
 use fixtures::{coord, fixture_store, local_coord, world_fixture};
 use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn mosaic_style(selection: PixelSelection, style: &TileStyle) -> TileStyle {
     let mut document: serde_json::Value = serde_json::from_str(style.raster_style_json()).unwrap();
@@ -73,11 +75,20 @@ async fn mosaic_with_nodata(shift: f64, invalid_unselected: bool) -> MosaicTiler
 
 #[tokio::test]
 async fn statistical_stretch_uses_complete_mosaic_after_both_stages() {
+    const STATISTICS_TIMEOUT: Duration = Duration::from_secs(120);
     let mosaic = mosaic_with_nodata(0.0, false).await;
+    let options = RequestOptions {
+        timeout: Some(STATISTICS_TIMEOUT),
+        ..Default::default()
+    };
     for stage in ["before_channels", "after_channels"] {
         for selection in ["first", "mean", "median"] {
             let style=TileStyle::from_raster_query(&format!("version=3.0&type=rgb&bidx=2&bidx=3&bidx=1&method=minmax&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Ftile%2Fv1.0.0%2Fschema.json%22%2C%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Atile%22%3A%7B%22tilesize%22%3A64%7D%2C%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22{selection}%22%2C%22stage%22%3A%22{stage}%22%7D%7D")).unwrap();
-            let bytes = mosaic.tile(coord(), &style).await.unwrap().unwrap();
+            let bytes = mosaic
+                .tile_with_options(coord(), &style, &options)
+                .await
+                .expect("render statistical mosaic tile")
+                .expect("mosaic covers the fixture tile");
             assert!(
                 image::load_from_memory(&bytes)
                     .unwrap()
