@@ -52,5 +52,44 @@ Published crate versions are immutable; verify archive contents and version numb
 ## Upgrade from 0.13 to 0.14 {#migration}
 
 - **Module exports:** Import `CogReader`, `CogReaderBuilder`, and `ReaderConfig` from `async_geotiff::io`, and `render` and `CompiledTileStyle` from `async_geotiff::render` (`io::cog` and `render::pipeline` are private).
-- **Ownership and cache handles:** `CogReader::read_window` returns an owned `ImageData`, `Tiler::warp_tile` / `warp_tile_with_options` return `Option<ImageData>`, and `compile_cached` returns a `CompiledTileStyle`. Pass `BlockCache` directly and clone it to share across readers.
+- **Ownership and cache handles.** `CogReader::read_window` returns an owned `ImageData`.
+  `Tiler::warp_tile` and `Tiler::warp_tile_with_options` return `Option<ImageData>`.
+  `compile_cached` moved from `style::params` to `style::tile_style` and returns a
+  `CompiledTileStyle` by value. Pass `BlockCache` directly and clone it to share across readers.
 - **MosaicJSON parsing:** Parse JSON text with `json.parse::<MosaicJsonSource>()` (`FromStr`) instead of the removed inherent `MosaicJsonSource::from_str`.
+
+### Masked resampling {#masked-resampling}
+
+`Resampling::sample_masked`, `Resampling::sample_average`,
+`Resampling::sample_average_polygon`, and `Resampling::sample_mode` take
+`&BandView` in place of separate data and mask arguments. Build the view once
+per band with `BandView::try_new`. The constructor returns `AgError::Warp` if
+the arrays differ in rows or columns. For a band without a mask, use
+`BandView::unmasked(values.view())`.
+
+```rust
+use async_geotiff::warp::resampler::{BandView, Resampling};
+
+let band = BandView::try_new(values.view(), mask.view())?;
+let value = Resampling::Nearest.sample_masked(&band, col, row, fill);
+```
+
+### Block cache errors {#block-cache-errors}
+
+`BlockCache::try_get_with` returns `Result<Arc<DecodedBlock>, Arc<AgError>>`.
+Concurrent callers waiting for the same initializer share the original error,
+including its source if present. Match on `err.as_ref()`. To propagate the
+shared error with `?`, use `Arc<AgError>` as your function's error type.
+
+```rust
+use async_geotiff::error::AgError;
+
+let block = cache
+    .try_get_with(key, init)
+    .await
+    .inspect_err(|err| {
+        if let AgError::Io(cause) = err.as_ref() {
+            eprintln!("Could not read block. {cause}");
+        }
+    })?;
+```
