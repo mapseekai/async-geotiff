@@ -33,8 +33,8 @@ cargo +stable publish --dry-run --locked
 提交发布变更并推送与版本号一致的标签：
 
 ```sh
-git tag v0.14.0
-git push origin main v0.14.0
+git tag v0.14.2
+git push origin main v0.14.2
 ```
 
 - **GitHub Release 与文档部署：** `Release` workflow 会核对标签与 `Cargo.toml` 版本号、安装原生依赖、运行测试、生成 `.crate` 归档并附加到 GitHub Release，随后触发 Cloudflare Pages 部署该精确提交的文档。仅推送标签不会上传到 crates.io。

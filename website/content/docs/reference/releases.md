@@ -33,8 +33,8 @@ The `.crate` archive is written under `target/package/`. Add `--allow-dirty` onl
 Commit the release changes and push the matching tag:
 
 ```sh
-git tag v0.14.0
-git push origin main v0.14.0
+git tag v0.14.2
+git push origin main v0.14.2
 ```
 
 - **GitHub Release and docs:** The `Release` workflow verifies the tag against `Cargo.toml`, installs native dependencies, runs tests, builds the `.crate` archive, attaches it to a GitHub Release, and triggers Cloudflare Pages deployment of the exact commit's documentation. Pushing a tag alone does not upload to crates.io.

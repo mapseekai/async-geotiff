@@ -10,6 +10,19 @@ called out explicitly under a **⚠️ BREAKING** marker.
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-13
+
+### Fixed
+
+- Avoid overflow in band means, population standard deviations, histogram
+  bins, and quantiles for extreme finite `f64` samples. For example,
+  `[-1e308, 1e308]` now yields a mean of zero and a standard deviation of
+  `1e308` in either order.
+- Infer missing means and standard deviations from extreme metadata bounds
+  without overflowing. Preserve explicit statistics.
+- Give the Mosaic statistical stretch regression test more time on busy
+  debug runners. The default request timeout remains 30 seconds.
+
 ## [0.14.1] - 2026-12-02
 
 ### Fixed
@@ -577,7 +590,9 @@ called out explicitly under a **⚠️ BREAKING** marker.
 - PNG output; example axum server with MapLibre / OpenLayers / Leaflet
   viewers and a local `data/*.tif` dataset picker.
 
-[Unreleased]: https://github.com/mapseekai/async-geotiff/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/mapseekai/async-geotiff/compare/v0.14.2...HEAD
+
+[0.14.2]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.14.2
 
 [0.14.1]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.14.1
 
