@@ -1,4 +1,7 @@
 //! Public integration tests for src/io/cog.rs.
+#[path = "../support/fixtures.rs"]
+mod fixtures;
+
 use std::sync::Arc;
 
 use async_geotiff::io::CogReader;
@@ -36,6 +39,19 @@ async fn debug_omits_source_identity_and_object_location() {
                 "reader debug exposed source details"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn level_gsd_preserves_nonfinite_resolution_on_every_level() {
+    let store = Arc::new(InMemory::new());
+    // Squaring these finite pixel sizes overflows the resolution calculation.
+    let bytes = fixtures::georeferenced_fixture(4326, [0., 0., 1e240, 1e240], Some([10; 3]));
+    store.put(&Path::from("large"), bytes.into()).await.unwrap();
+    let reader = CogReader::open_object_store(store, "large").await.unwrap();
+    assert!(reader.level_count() > 1);
+    for level in 0..reader.level_count() {
+        assert_eq!(reader.level_gsd(level).unwrap(), f64::INFINITY);
     }
 }
 

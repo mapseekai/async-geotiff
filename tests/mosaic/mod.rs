@@ -109,9 +109,9 @@ async fn statistics_and_pixels_share_the_same_asset_snapshots() {
         ..Default::default()
     };
     let style = statistical_style("mean", "before_channels");
-    let render = || async {
+    let render = async |style: &TileStyle| {
         let bytes = mosaic
-            .tile_with_options(coord(), &style, &options)
+            .tile_with_options(coord(), style, &options)
             .await
             .unwrap()
             .unwrap();
@@ -121,7 +121,7 @@ async fn statistics_and_pixels_share_the_same_asset_snapshots() {
             .get_pixel(32, 32)
             .0
     };
-    let mut tile = std::pin::pin!(render());
+    let mut tile = std::pin::pin!(render(&style));
     // Stop polling once A's four level-zero blocks have been decoded for
     // statistics. The tile phase has not started while B is still pending.
     poll_fn(|cx| {
@@ -144,7 +144,15 @@ async fn statistics_and_pixels_share_the_same_asset_snapshots() {
     // Each snapshot has a constant mean, mapped to mid-gray by minmax.
     // Applying the old stretch to new pixels would produce white.
     assert_eq!(tile.await, [128, 128, 128, 255]);
-    assert_eq!(render().await, [128, 128, 128, 255]);
+    assert_eq!(render(&style).await, [128, 128, 128, 255]);
+    // A constant image is mid-gray in either version. Read A without the
+    // statistical stretch to prove the next request sees its replacement.
+    let fixed = TileStyle::from_raster_query(
+        "version=3.0&type=rgb&bidx=1&bidx=2&bidx=3&method=linear&rescale=0,255",
+    )
+    .unwrap();
+    let first = mosaic_style(PixelSelection::First, &fixed);
+    assert_eq!(render(&first).await, [110, 110, 110, 255]);
 }
 
 #[tokio::test]

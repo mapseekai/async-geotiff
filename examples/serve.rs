@@ -194,7 +194,9 @@ fn env_filter() -> tracing_subscriber::EnvFilter {
 }
 
 fn init_tracing() {
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
 
     #[cfg(feature = "tokio-console")]
     {

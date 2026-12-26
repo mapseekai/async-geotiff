@@ -586,10 +586,8 @@ impl RasterPlan {
         let out = rgba.as_slice_mut()?;
         // Small tiles and LUT lookups do not amortize thread scheduling.
         if integer_lut.is_none() && out.len() >= 256 * 256 * 4 {
-            use rayon::{
-                iter::{IndexedParallelIterator, ParallelIterator},
-                slice::ParallelSliceMut,
-            };
+            use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+            use rayon::slice::ParallelSliceMut;
             out.par_chunks_mut(CHUNK_PIXELS * 4)
                 .enumerate()
                 .for_each(render_chunk);
@@ -811,6 +809,11 @@ mod tests {
                 transform: crate::bounds::GeoTransform::from_gdal(&[0., 1., 0., 2., 0., -1.]),
                 nodata: None,
             };
+            let unbound = TileStyle::from_raster_query(&format!("{query}&method=minmax")).unwrap();
+            assert!(matches!(
+                render::render(&image, &compile(&unbound).unwrap()),
+                Err(AgError::Query { name, .. }) if name == "statistics"
+            ));
             for shape in [(1, 1), (3, 2), (2, 3)] {
                 image.mask = Some(Array2::from_elem(shape, true));
                 assert!(matches!(

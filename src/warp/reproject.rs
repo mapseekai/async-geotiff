@@ -5,6 +5,8 @@
 //! with the chosen kernel.
 
 use ndarray::{Array2, Array3};
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+use rayon::slice::ParallelSliceMut;
 
 use crate::bounds::{Bbox, GeoTransform};
 use crate::crs::Crs;
@@ -235,10 +237,6 @@ fn warp_bands(
         })
         .collect();
 
-    use rayon::{
-        iter::{IndexedParallelIterator, ParallelIterator},
-        slice::ParallelSliceMut,
-    };
     let is_average = matches!(resampling, Resampling::Average);
     let footprint_corners = matches!(resampling, Resampling::Average | Resampling::Mode)
         .then(|| {
@@ -503,10 +501,6 @@ fn sample_nearest_native<T: Copy + Default + Into<f64> + Send + Sync>(
     nodata: Option<f64>,
     fill: T,
 ) -> (Array3<T>, Array2<bool>) {
-    use rayon::{
-        iter::{IndexedParallelIterator, ParallelIterator},
-        slice::ParallelSliceMut,
-    };
     let (height, width) = (coords.len(), coords[0].len());
     let (src_h, src_w) = (source.shape()[1], source.shape()[2]);
     let mut output = Array3::from_elem((selected.len(), height, width), fill);
@@ -812,10 +806,6 @@ fn resize_bands<T: bytemuck::Pod + Default + Send + Sync>(
 ) -> AgResult<Array3<T>> {
     use fast_image_resize as fr;
     use ndarray::Axis;
-    use rayon::{
-        iter::{IndexedParallelIterator, ParallelIterator},
-        slice::ParallelSliceMut,
-    };
     let bands = src_arr.shape()[0];
     let src_h = src_arr.shape()[1];
     let src_w = src_arr.shape()[2];

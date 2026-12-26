@@ -826,7 +826,7 @@ impl CogReader {
         let pixels = width
             .checked_mul(height)
             .ok_or_else(|| AgError::Tiff("window pixel count overflow".into()))?;
-        let ifd = self.data_ifd(level)?;
+        let (ifd, level_transform) = self.level_ifd_and_transform(level)?;
         let bytes_per_pixel: u64 = u64::from(ifd.samples_per_pixel())
             * u64::from(ifd.bits_per_sample().iter().copied().max().unwrap_or(8)).div_ceil(8);
         let output_bytes = pixels
@@ -1018,7 +1018,14 @@ impl CogReader {
 
         #[cfg(feature = "perf-tracing")]
         let assemble_started = Instant::now();
-        let image = self.assemble_image(level, stitched, mask, col_off, row_off, width, height)?;
+        let image = ImageData {
+            pixels: stitched,
+            mask,
+            bbox: pixel_window_bbox(level_transform, col_off, row_off, width, height)?,
+            crs: self.src_crs.clone(),
+            transform: level_transform.translated(col_off as f64, row_off as f64),
+            nodata: ifd.gdal_nodata().and_then(|s| s.parse::<f64>().ok()),
+        };
         #[cfg(feature = "perf-tracing")]
         let assemble_ms = assemble_started.elapsed();
         crate::perf_trace! {
@@ -1039,39 +1046,6 @@ impl CogReader {
             );
         }
         Ok(image)
-    }
-}
-
-impl CogReader {
-    /// Attach georeferencing and nodata to a window already stitched and
-    /// alpha-promoted by the same CPU job.
-    #[allow(clippy::too_many_arguments)]
-    fn assemble_image(
-        &self,
-        level: usize,
-        pixels: PixelData,
-        mask: Option<Array2<bool>>,
-        col_off: i64,
-        row_off: i64,
-        width: u64,
-        height: u64,
-    ) -> AgResult<ImageData> {
-        let level_transform = self.level_transform(level)?;
-        let window_transform = level_transform.translated(col_off as f64, row_off as f64);
-        let bbox_world = pixel_window_bbox(level_transform, col_off, row_off, width, height)?;
-        let nodata = self
-            .data_ifd(level)?
-            .gdal_nodata()
-            .and_then(|s| s.parse::<f64>().ok());
-
-        Ok(ImageData {
-            pixels,
-            mask,
-            bbox: bbox_world,
-            crs: self.src_crs.clone(),
-            transform: window_transform,
-            nodata,
-        })
     }
 
     /// Per-band [`ScaleOffset`] from GDAL metadata; [`ScaleOffset::IDENTITY`]
