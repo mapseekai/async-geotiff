@@ -377,13 +377,9 @@ impl<S: MosaicSource> MosaicTiler<S> {
             for asset in statistics_assets {
                 context.check()?;
                 let key = (asset.url.as_str(), asset.source_id.as_str());
-                let reader = match pinned.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(self.pool.get_or_open(key.0, key.1).await?)
-                    }
-                };
-                readers.push(Arc::clone(reader));
+                let reader = self.pool.get_or_open(key.0, key.1).await?;
+                pinned.insert(key, Arc::clone(&reader));
+                readers.push(reader);
             }
             crate::style::statistics::resolve(
                 style,

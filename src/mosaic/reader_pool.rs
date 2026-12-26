@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use moka::ops::compute::Op;
 use object_store::ObjectStore;
 use tokio::sync::OnceCell;
 
@@ -173,28 +174,43 @@ impl ReaderPool {
     /// Existing reader handles remain pinned to their original snapshot.
     pub async fn invalidate(&self, key: &str, source_id: &str) {
         self.cache
-            .invalidate(&(key.to_owned(), source_id.to_owned()))
+            .entry((key.to_owned(), source_id.to_owned()))
+            .and_compute_with(|_| async { Op::Remove })
             .await;
     }
 
     /// Get the cached reader for `key`, opening it on first use. In HTTP mode
     /// `key` is an HTTP URL; in object_store mode it is a decoded object key
     /// within the injected store. Concurrent first-opens for
-    /// the same identity share an in-flight open. Failed opens can be retried. The caller-supplied `source_id` is
-    /// the immutable source version for this COG. Change it when bytes change.
+    /// the same identity share an in-flight open. Failed opens can be retried.
+    /// The caller-supplied `source_id` identifies the immutable source version
+    /// for this COG. Change it when bytes change.
     /// Cache identities also include the key and a private pool namespace;
     /// sharing a BlockCache shares its memory budget, not cross-pool entries.
     /// All readers share the pool's single [`BlockCache`] and [`CpuLimiter`].
     pub async fn get_or_open(&self, key: &str, source_id: &str) -> AgResult<Arc<CogReader>> {
-        // Publish the slot before any I/O. Invalidation detaches it even when
-        // an open is in flight. Only successful readers are shared, so a
-        // waiter can retry under its own deadline if the first caller exits.
-        let slot = self
-            .cache
-            .get_with((key.to_owned(), source_id.to_owned()), async {
-                Arc::new(OnceCell::new())
-            })
-            .await;
+        // Serialize slot publication with invalidation on this key only.
+        // A cache initializer shared across invalidation could otherwise
+        // hand a late waiter the detached slot. Never hold the key over I/O.
+        let cache_key = (key.to_owned(), source_id.to_owned());
+        let slot = match self.cache.get(&cache_key).await {
+            Some(slot) => slot,
+            None => self
+                .cache
+                .entry(cache_key)
+                .and_compute_with(|current| async move {
+                    if current.is_some() {
+                        Op::Nop
+                    } else {
+                        Op::Put(Arc::new(OnceCell::new()))
+                    }
+                })
+                .await
+                .into_entry()
+                .expect("an existing slot was kept or a new one inserted")
+                .into_value(),
+        };
+        // Only successful opens are shared. Waiters retry on their own deadline.
         slot.get_or_try_init(|| async {
             let config = ReaderConfig {
                 work_budget: self.work_budget.clone(),
@@ -427,6 +443,25 @@ mod tests {
         let (first, second) = tokio::try_join!(first, second).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert!(Arc::ptr_eq(&first, &open().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn invalidation_waits_for_slot_publication_but_not_for_io() {
+        let pool = ReaderPool::builder(8).build();
+        let key = ("asset".to_owned(), "v".to_owned());
+        let (release, held) = tokio::sync::oneshot::channel();
+        let mut publish =
+            std::pin::pin!(pool.cache.entry(key.clone()).and_compute_with(|_| async {
+                held.await.unwrap();
+                Op::Put(Arc::new(OnceCell::new()))
+            }));
+        assert!(futures::poll!(publish.as_mut()).is_pending());
+        let mut invalidate = std::pin::pin!(pool.invalidate(&key.0, &key.1));
+        assert!(futures::poll!(invalidate.as_mut()).is_pending());
+        release.send(()).unwrap();
+        publish.await;
+        invalidate.await;
+        assert!(pool.cache.get(&key).await.is_none());
     }
 
     #[tokio::test]

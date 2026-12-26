@@ -418,7 +418,7 @@ mod tests {
                 if range.start == 8 && !self.header {
                     return Ok(Bytes::from_static(&[1, 0]));
                 }
-                Err(std::io::Error::other("source changed during read").into())
+                Err(std::io::Error::other("directory read interrupted").into())
             }
         }
         for header in [false, true] {
@@ -442,7 +442,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-                assert_eq!(error.contains("source changed"), !redact);
+                assert_eq!(error.contains("directory read interrupted"), !redact);
                 assert_eq!(error.contains("HTTP range request failed"), redact);
                 assert!(!error.contains("invalid or oversized"));
             }
@@ -463,6 +463,37 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("invalid or oversized"));
+    }
+
+    #[tokio::test]
+    async fn ifd_preflight_preserves_snapshot_precondition_failures() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("changing.tif");
+        let bytes = Bytes::from_static(include_bytes!("../../tests/fixtures/rgb_nodata.tif"));
+        store.put(&path, bytes.clone().into()).await.unwrap();
+        let snapshot = SnapshotStore::open(
+            store.clone(),
+            path.clone(),
+            SnapshotPolicy::RequireValidator,
+            4096,
+            4096,
+            crate::work_budget::WorkBudget::new(4096),
+        )
+        .await
+        .unwrap();
+        store.put(&path, bytes.into()).await.unwrap();
+        let reader = async_tiff::reader::ObjectReader::new(snapshot, path);
+        let error = preflight_ifd(
+            &reader,
+            8,
+            false,
+            async_tiff::reader::Endianness::LittleEndian,
+            &Default::default(),
+            u64::MAX,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("precondition"), "{error}");
     }
 
     #[test]

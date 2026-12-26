@@ -185,7 +185,7 @@ See [production operation](https://async-geotiff.pages.dev/docs/guides/productio
 
 The library emits [`tracing`](https://docs.rs/tracing) spans only and has no OpenTelemetry dependency.
 
-`CogReader::read_window` records `level`, `col_off`, `row_off`, `width` and `height` by default. With `perf-tracing`, `Tiler::tile` also records `tms`, `z`, `x`, `y` and `format`. Calling `tile_with_options` directly skips the tile span. Neither span adds a source ID. The host can export spans via `tracing-opentelemetry`.
+`CogReader::read_window` records `col_off` and `row_off` by default. It declares `level`, `width` and `height` but leaves them empty. With `perf-tracing`, `Tiler::tile` also records `coord`, `tms`, `z`, `x`, `y` and `format`. Calling `tile_with_options` directly skips the tile span. Neither span adds a source ID. The host can export spans via `tracing-opentelemetry`.
 
 ```rust
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};

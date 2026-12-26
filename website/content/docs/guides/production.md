@@ -56,7 +56,7 @@ let tiler = Tiler::new(reader);
 
 ## Observability {#observability}
 
-- `CogReader::read_window` records `level`, `col_off`, `row_off`, `width` and `height` by default. With `perf-tracing`, `Tiler::tile` also records `tms`, `z`, `x`, `y` and `format`. Calling `tile_with_options` directly skips the tile span. Neither span adds a source ID. The host can export via `tracing-opentelemetry`.
+- `CogReader::read_window` records `col_off` and `row_off` by default. It declares `level`, `width` and `height` but leaves them empty. With `perf-tracing`, `Tiler::tile` also records `coord`, `tms`, `z`, `x`, `y` and `format`. Calling `tile_with_options` directly skips the tile span. Neither span adds a source ID. The host can export via `tracing-opentelemetry`.
 - **Metrics:** Record request count, latency percentiles, error rate, and `Ok(None)` rate at the HTTP or application boundary; poll `BlockCache::stats()` separately.
 
 ## Remote access security {#security}

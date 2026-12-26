@@ -23,8 +23,11 @@ called out explicitly under a **⚠️ BREAKING** marker.
 - Use built-in Web Mercator transforms for point queries without PROJ. Compare
   NoData exactly, and preserve histogram endpoints for tiny sample ranges.
 - Skip unused integer RGB lookup tables and reuse resolved stretch parameters.
-- Pin `object_store` to 0.14.2 for Rust 1.92 consumers. Downstream manifests
-  requiring 0.14.3 must adjust that constraint.
+
+### Changed
+
+- **⚠️ BREAKING** Pin `object_store` to 0.14.2 for Rust 1.92 consumers.
+  Downstream manifests requiring 0.14.3 must adjust that constraint.
 
 ### Deprecated
 

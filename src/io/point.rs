@@ -33,6 +33,10 @@ fn coord_to_pixel(
     width: u32,
     height: u32,
 ) -> AgResult<Option<(i64, i64)>> {
+    // Inverse Mercator can turn infinite northing into a finite pole.
+    if !x.is_finite() || !y.is_finite() {
+        return Ok(None);
+    }
     let mut pts = [(x, y)];
     let (sx, sy) = match convert_batch(coord_crs, src_crs, &mut pts) {
         Ok(()) => pts[0],
@@ -53,7 +57,7 @@ fn coord_to_pixel(
         return Ok(None);
     }
 
-    // 3) Floor to integer pixel, bounds-check.
+    // Floor to integer pixel, bounds-check.
     let col = col_f.floor() as i64;
     let row = row_f.floor() as i64;
     if col < 0 || row < 0 || col >= i64::from(width) || row >= i64::from(height) {
@@ -244,6 +248,18 @@ mod tests {
     fn non_finite_projected_coord_is_none() {
         let crs = Crs::epsg(3857);
         let p = coord_to_pixel(f64::NAN, 0.0, &crs, &crs, north_up_transform(), 10, 10).unwrap();
+        assert_eq!(p, None);
+        let polar = GeoTransform::from_gdal(&[-64., 1., 0., 90., 0., -1.]);
+        let p = coord_to_pixel(
+            -1_000_000.,
+            f64::INFINITY,
+            &crs,
+            &Crs::epsg(4326),
+            polar,
+            64,
+            64,
+        )
+        .unwrap();
         assert_eq!(p, None);
     }
 

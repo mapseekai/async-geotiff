@@ -185,7 +185,7 @@ CPU 密集型的解码、拼接、重投影和渲染任务在异步信号量保�
 
 库只发出 [`tracing`](https://docs.rs/tracing) span，不依赖 OpenTelemetry。
 
-`CogReader::read_window` 默认记录 `level`、`col_off`、`row_off`、`width` 和 `height`。启用 `perf-tracing` 后，`Tiler::tile` 还会记录 `tms`、`z`、`x`、`y` 和 `format`。直接调用 `tile_with_options` 会跳过该瓦片 span。两处均不添加源 ID。宿主应用可通过 `tracing-opentelemetry` 导出。
+`CogReader::read_window` 默认记录 `col_off` 和 `row_off`。`level`、`width` 和 `height` 只声明了字段，未填入值。启用 `perf-tracing` 后，`Tiler::tile` 还会记录 `coord`、`tms`、`z`、`x`、`y` 和 `format`。直接调用 `tile_with_options` 会跳过该瓦片 span。两处均不添加源 ID。宿主应用可通过 `tracing-opentelemetry` 导出。
 
 ```rust
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
