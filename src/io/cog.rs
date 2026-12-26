@@ -2,7 +2,8 @@
 
 mod blocks;
 
-use blocks::{block_work_bytes, transport_error};
+use crate::io::snapshot::transport_error;
+use blocks::block_work_bytes;
 #[cfg(test)]
 use blocks::{prefetch_blocks, ring_coords};
 
@@ -443,16 +444,21 @@ impl CogReader {
             .await
     }
 
-    /// Open from an existing `ObjectReader` with default configuration —
-    /// shorthand for `CogReader::builder().open(reader)`.
+    /// Always returns an error because an opaque reader cannot provide
+    /// the validator required by the default snapshot policy.
+    /// Prefer [`Self::open_object_store`]. Only for immutable bytes, use
+    /// `CogReader::builder().snapshot_policy(SnapshotPolicy::AssumeImmutable).open(reader).await`.
+    #[deprecated(
+        note = "use CogReader::open_object_store or explicitly select SnapshotPolicy::AssumeImmutable for immutable readers"
+    )]
     pub async fn open_with_reader(reader: ObjectReader) -> AgResult<Self> {
         Self::builder().open(reader).await
     }
 
-    /// Open from an existing `ObjectReader` with an explicit cache config.
+    /// Like [`Self::open_with_reader`], this always fails under the default snapshot policy.
     #[deprecated(
         since = "0.0.9",
-        note = "use `CogReader::builder().cache_config(cache).open(reader)`"
+        note = "use CogReader::builder().cache_config(cache).open_object_store(store, key)"
     )]
     pub async fn open_with_reader_and_cache(
         reader: ObjectReader,
@@ -462,10 +468,10 @@ impl CogReader {
     }
 
     /// Open from an existing `ObjectReader` with explicit cache and decode
-    /// concurrency settings.
+    /// concurrency settings. Requires explicit `SnapshotPolicy::AssumeImmutable`.
     #[deprecated(
         since = "0.0.9",
-        note = "use `CogReader::builder().reader_config(config).open(reader)`"
+        note = "use CogReader::builder().reader_config(config).open_object_store(store, key)"
     )]
     pub async fn open_with_reader_and_config(
         reader: ObjectReader,
@@ -599,8 +605,8 @@ impl CogReader {
             prefetch_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         cog.level_gsds = (0..cog.level_count())
-            .map(|level| cog.compute_level_gsd(level).unwrap_or(f64::INFINITY))
-            .collect();
+            .map(|level| cog.compute_level_gsd(level))
+            .collect::<AgResult<_>>()?;
         Ok(cog)
     }
 
@@ -766,17 +772,10 @@ impl CogReader {
     /// # Errors
     /// Returns [`AgError::MissingGeo`] when `level` is outside [`Self::level_count`].
     pub fn level_gsd(&self, level: usize) -> AgResult<f64> {
-        match self
-            .level_gsds
+        self.level_gsds
             .get(level)
             .copied()
-            .filter(|v| v.is_finite())
-        {
-            Some(gsd) => Ok(gsd),
-            // Preserve the previous error/non-finite behavior for malformed or
-            // out-of-range levels; normal levels stay on the cached fast path.
-            None => self.compute_level_gsd(level),
-        }
+            .ok_or(AgError::MissingGeo("overview level"))
     }
 
     /// Select an overview without a tolerance tied to CRS units.
@@ -830,12 +829,10 @@ impl CogReader {
         let ifd = self.data_ifd(level)?;
         let bytes_per_pixel: u64 = u64::from(ifd.samples_per_pixel())
             * u64::from(ifd.bits_per_sample().iter().copied().max().unwrap_or(8)).div_ceil(8);
-        let bytes = pixels.checked_mul(bytes_per_pixel.saturating_add(1));
-        if pixels > self.max_window_pixels || bytes.is_none_or(|n| n > self.max_window_bytes) {
-            return Err(AgError::Tiff(
-                "source window exceeds pixel/byte limit".into(),
-            ));
-        }
+        let output_bytes = pixels
+            .checked_mul(bytes_per_pixel.saturating_add(1))
+            .filter(|&bytes| pixels <= self.max_window_pixels && bytes <= self.max_window_bytes)
+            .ok_or_else(|| AgError::Tiff("source window exceeds pixel/byte limit".into()))?;
         checked_window_end(col_off, width, "column")?;
         checked_window_end(row_off, height, "row")?;
         // Bound the window to the level's pixel extent so a caller-supplied
@@ -843,7 +840,7 @@ impl CogReader {
         // (the output buffers below are sized `bands × height × width`). Every
         // in-crate caller already clamps to the extent; this rejects the
         // out-of-bounds windows an external caller could otherwise pass.
-        let (lvl_w, lvl_h) = self.level_dimensions(level)?;
+        let (lvl_w, lvl_h) = (ifd.image_width(), ifd.image_height());
         if col_off < 0 || row_off < 0 {
             return Err(AgError::Tiff(format!(
                 "window origin ({col_off},{row_off}) is negative"
@@ -855,7 +852,6 @@ impl CogReader {
             )));
         }
 
-        let ifd = self.data_ifd(level)?;
         let block_coords = |ifd: &ImageFileDirectory| -> AgResult<_> {
             let ((tx0, tx1), (ty0, ty1)) =
                 tile_range_for_window(ifd, col_off, row_off, width, height)
@@ -892,7 +888,6 @@ impl CogReader {
                 )?)
                 .ok_or_else(|| AgError::ResourceLimit("read work estimate overflow".into()))?;
         }
-        let output_bytes = bytes.unwrap(); // checked against window limits above
         work_bytes = work_bytes
             .checked_add(output_bytes.saturating_mul(2))
             .ok_or_else(|| AgError::ResourceLimit("read work estimate overflow".into()))?;
@@ -1531,7 +1526,8 @@ mod tests {
         use std::sync::Arc;
 
         #[tokio::test]
-        async fn open_object_store_matches_open_with_reader() {
+        #[allow(deprecated)]
+        async fn opaque_readers_require_explicit_immutable_policy() {
             let fs = Arc::new(LocalFileSystem::new_with_prefix(".").unwrap());
             let key = "tests/fixtures/rgb_nodata.tif";
 
@@ -1540,13 +1536,14 @@ mod tests {
                 .await
                 .expect("open_object_store");
 
-            // Old explicit path (must still produce an equivalent reader).
             let reader = ObjectReader::new(fs, object_store::path::Path::from(key));
+            assert!(matches!(CogReader::open_with_reader(reader.clone()).await,
+                Err(crate::error::AgError::Tiff(message)) if message.contains("AssumeImmutable")));
             let via_reader = CogReader::builder()
                 .snapshot_policy(crate::io::SnapshotPolicy::AssumeImmutable)
                 .open(reader)
                 .await
-                .expect("open_with_reader");
+                .expect("immutable reader");
 
             // GeoTransform does not impl PartialEq (wraps raffine::Affine);
             // compare wgs84_bounds() which returns [f64; 4] and does.

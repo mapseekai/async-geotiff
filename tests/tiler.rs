@@ -18,6 +18,43 @@ use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt};
 use std::sync::Arc;
 
 #[tokio::test]
+async fn interpolation_halo_does_not_extend_tile_coverage() {
+    let cache = async_geotiff::io::BlockCache::new(Default::default());
+    let reader = CogReader::builder()
+        .block_cache(cache.clone())
+        .open_object_store(fixture_store().await, "a")
+        .await
+        .unwrap();
+    let tiler = Tiler::new(Arc::new(reader));
+    let outside = TileCoord {
+        tms: async_geotiff::tms::TileMatrixSet::WorldCrs84Quad,
+        z: 17,
+        x: 138401,
+        y: 50943,
+    };
+    for kernel in ["nearest", "bilinear", "cubic", "lanczos"] {
+        let style = TileStyle::from_raster_query(&format!(
+            "version=3.0&type=gray&bidx=1&resampling={kernel}"
+        ))
+        .unwrap();
+        let fetched = cache.stats().fetched;
+        assert!(
+            tiler.tile(outside, &style).await.unwrap().is_none(),
+            "{kernel}"
+        );
+        assert_eq!(cache.stats().fetched, fetched);
+        let edge = TileCoord {
+            x: outside.x - 1,
+            ..outside
+        };
+        assert!(
+            tiler.tile(edge, &style).await.unwrap().is_some(),
+            "{kernel}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn mercator_source_preserves_actual_polar_coverage() {
     let radius = 6_378_137.0;
     let extent = std::f64::consts::PI * radius;

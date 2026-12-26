@@ -194,7 +194,7 @@ fn env_filter() -> tracing_subscriber::EnvFilter {
 }
 
 fn init_tracing() {
-    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
     #[cfg(feature = "tokio-console")]
     {
@@ -319,7 +319,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build();
         state = state.with_stac_mosaic(mosaic);
         mosaic_loaded = true;
-        println!("STAC mosaic loaded from {}", stac.api_url);
+        println!("STAC mosaic loaded");
     }
     let app = route_maplibre_viewer(server::router(Arc::new(state)), view, mosaic_loaded)
         .route(

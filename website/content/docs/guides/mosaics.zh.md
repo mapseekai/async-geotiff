@@ -104,7 +104,7 @@ STAC 发现限制与客户端定制：
 
 - **分页与元数据上限：** 按服务端顺序跟随同源 GET/POST 分页，硬限制为单响应 **1 MiB**、累计响应 **8 MiB**、**128 页**及资产元数据 **8 MiB**；超限直接报错，不返回不完整结果。
 - **自定义 HTTP 客户端：** 需要自定义认证头、代理或超时时，将未 `build()` 的 `reqwest` 0.11 `ClientBuilder` 传入 `StacSource::with_http_client_builder(api_url, builder, collections, asset_key)?`。`StacSource` 保留原有配置，并将重定向策略替换为最多 10 次同源跳转（跨源跳转在发送凭据前拒绝），传输错误不暴露完整 URL。`StacSource::new` 签名保持不变。
-- **已弃用构造函数：** `with_http_client` 和 `with_client` 会在发现阶段直接报错（已构建客户端的重定向策略无法覆盖）；迁移时请将认证头与超时配置放入 `ClientBuilder` 并改用 `with_http_client_builder`。
+- 已构建客户端的重定向策略无法替换。已弃用的 `with_http_client` 在构造时返回 `Err`，`with_client` 返回的源会在资产发现时出错。请将认证头和超时配置迁入 `ClientBuilder`，改用 `with_http_client_builder`。
 
 ## HTTP 资产访问策略 {#http-policy}
 
@@ -112,7 +112,7 @@ STAC 发现限制与客户端定制：
 | --- | --- | --- |
 | 默认策略 | 公网与私网 HTTP(S) 主机 | 环回地址、链路本地地址、云元数据地址 |
 | `HttpAccessPolicy::strict()` | 仅公网 HTTPS 主机 | HTTP、私有网段、环回、链路本地、云元数据地址 |
-| `HttpAccessPolicy::permissive()` | 任意 HTTP(S) 主机（仅限运维完全受控的资产列表） | 无 |
+| `HttpAccessPolicy::permissive()` | 由运维控制的 HTTP(S) 主机，含回环、链路本地和私有地址 | 未指定地址（`0.0.0.0`、`::`） |
 
 - 示例服务会显式放行自身 HTTP 主机名以读取 `/data` 资产，其余主机沿用默认策略（无环境变量覆盖）。接收不可信 MosaicJSON 或 STAC 输入的服务应直接构造 `MosaicTiler` 并传入 `HttpAccessPolicy::strict()`。
 - 镶嵌错误与日志会自动脱敏预签名 URL 中的查询字符串。

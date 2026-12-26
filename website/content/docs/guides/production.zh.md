@@ -56,7 +56,7 @@ let tiler = Tiler::new(reader);
 
 ## 可观测性 {#observability}
 
-- **链路追踪：** `Tiler::tile` 与 `CogReader::read_window` 发出 `tracing` span。需要 OTLP 导出时在宿主应用中挂载 `tracing-opentelemetry` layer（库不依赖 OpenTelemetry）。
+- `CogReader::read_window` 默认记录 `level`、`col_off`、`row_off`、`width` 和 `height`。启用 `perf-tracing` 后，`Tiler::tile` 还会记录 `tms`、`z`、`x`、`y` 和 `format`。直接调用 `tile_with_options` 会跳过该瓦片 span。两处均不添加源 ID。宿主应用可通过 `tracing-opentelemetry` 导出。
 - **指标采集：** 在 HTTP 或应用边界统计请求量、延迟分位数、错误率与 `Ok(None)` 比例；另行轮询 `BlockCache::stats()`。
 
 ## 远程访问安全 {#security}

@@ -1,4 +1,5 @@
 //! A read-only, conditional view of one object, including metadata reads.
+use crate::error::AgError;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_util::{
@@ -52,8 +53,6 @@ fn invalid(message: &'static str) -> Error {
 pub(crate) fn resource_error(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<crate::error::AgError> {
-    use crate::error::AgError;
-
     let mut current = Some(error);
     while let Some(error) = current {
         match error.downcast_ref::<AgError>() {
@@ -69,9 +68,21 @@ pub(crate) fn resource_error(
     }
     None
 }
-pub(crate) fn into_ag_error(error: Error) -> crate::error::AgError {
-    resource_error(&error)
-        .unwrap_or_else(|| crate::error::AgError::Tiff(format!("snapshot: {error}")))
+/// Drop the transport error entirely for HTTP readers: its Display and source
+/// can contain the complete signed URL. Local/store errors retain diagnostics.
+pub(crate) fn transport_error(error: &async_tiff::error::AsyncTiffError, redact: bool) -> AgError {
+    if let Some(resource) = crate::io::snapshot::resource_error(error) {
+        return resource;
+    }
+    if redact {
+        AgError::Tiff("HTTP range request failed".into())
+    } else {
+        AgError::Tiff(format!("range read failed: {error}"))
+    }
+}
+
+pub(crate) fn into_ag_error(error: Error) -> AgError {
+    resource_error(&error).unwrap_or_else(|| AgError::Tiff(format!("snapshot: {error}")))
 }
 
 fn unsupported() -> Error {
@@ -303,7 +314,6 @@ pub(crate) async fn preflight_ifd(
     config: &crate::io::ReaderConfig,
     remaining_bytes: u64,
 ) -> crate::error::AgResult<u64> {
-    use crate::error::AgError;
     let malformed = || AgError::Tiff("invalid or oversized TIFF directory".into());
     let read_uint = |bytes: &[u8]| -> u64 {
         match endian {
@@ -326,7 +336,7 @@ pub(crate) async fn preflight_ifd(
     let header = fetcher
         .fetch(offset..header_end)
         .await
-        .map_err(|e| resource_error(&e).unwrap_or_else(malformed))?;
+        .map_err(|e| transport_error(&e, config.redact_transport_errors))?;
     if header.len() != header_size as usize {
         return Err(malformed());
     }
@@ -345,7 +355,7 @@ pub(crate) async fn preflight_ifd(
     let table = fetcher
         .fetch(header_end..table_end)
         .await
-        .map_err(|e| resource_error(&e).unwrap_or_else(malformed))?;
+        .map_err(|e| transport_error(&e, config.redact_transport_errors))?;
     if table.len() != table_size as usize {
         return Err(malformed());
     }
@@ -390,6 +400,70 @@ pub(crate) async fn preflight_ifd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ifd_preflight_distinguishes_fetch_failures_from_malformed_directories() {
+        use async_tiff::{error::AsyncTiffResult, metadata::MetadataFetch, reader::Endianness};
+        #[derive(Debug)]
+        struct Directory {
+            header: bool,
+            truncated: bool,
+        }
+        #[async_trait::async_trait]
+        impl MetadataFetch for Directory {
+            async fn fetch(&self, range: Range<u64>) -> AsyncTiffResult<Bytes> {
+                if self.truncated {
+                    return Ok(Bytes::new());
+                }
+                if range.start == 8 && !self.header {
+                    return Ok(Bytes::from_static(&[1, 0]));
+                }
+                Err(std::io::Error::other("source changed during read").into())
+            }
+        }
+        for header in [false, true] {
+            for redact in [false, true] {
+                let config = crate::io::ReaderConfig {
+                    redact_transport_errors: redact,
+                    ..Default::default()
+                };
+                let fetch = Directory {
+                    header,
+                    truncated: false,
+                };
+                let error = preflight_ifd(
+                    &fetch,
+                    8,
+                    false,
+                    Endianness::LittleEndian,
+                    &config,
+                    u64::MAX,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert_eq!(error.contains("source changed"), !redact);
+                assert_eq!(error.contains("HTTP range request failed"), redact);
+                assert!(!error.contains("invalid or oversized"));
+            }
+        }
+        let truncated = Directory {
+            header: true,
+            truncated: true,
+        };
+        let error = preflight_ifd(
+            &truncated,
+            8,
+            false,
+            Endianness::LittleEndian,
+            &Default::default(),
+            u64::MAX,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("invalid or oversized"));
+    }
 
     #[test]
     fn request_control_errors_survive_object_store_wrappers() {

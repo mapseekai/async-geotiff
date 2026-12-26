@@ -48,8 +48,9 @@ impl Default for HttpAccessPolicy {
 }
 
 impl HttpAccessPolicy {
-    /// No restrictions — the pre-guard behavior. Use only when every asset URL
-    /// is operator-controlled (e.g. a trusted internal mosaic index).
+    /// Allow HTTP(S) on private, loopback and link-local networks for
+    /// operator-controlled URLs only. Unspecified addresses remain blocked
+    /// unless an explicit [`Self::allow_host`] entry bypasses IP checks.
     pub fn permissive() -> Self {
         Self {
             allow_http: true,
@@ -300,7 +301,7 @@ mod tests {
             .await
             .is_ok());
         assert!(validate_http_url("http://10.0.0.5/x.tif", &p).await.is_ok());
-        assert!(validate_http_url("https://example.com/x.tif", &p)
+        assert!(validate_http_url("https://192.0.2.1/x.tif", &p)
             .await
             .is_ok());
     }
@@ -322,6 +323,9 @@ mod tests {
     #[tokio::test]
     async fn permissive_allows_loopback() {
         let p = HttpAccessPolicy::permissive();
+        for url in ["http://0.0.0.0/x.tif", "https://[::]/x.tif"] {
+            assert!(validate_http_url(url, &p).await.is_err());
+        }
         assert!(validate_http_url("http://127.0.0.1:9000/x.tif", &p)
             .await
             .is_ok());

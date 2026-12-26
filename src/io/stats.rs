@@ -136,8 +136,7 @@ fn band_stats<T: Copy + Into<f64>>(
     bin_count: usize,
 ) -> Vec<BandStats> {
     let bins = bin_count.max(1);
-    let is_valid =
-        |&v: &f64| v.is_finite() && nodata.is_none_or(|nd| nd.is_nan() || (v - nd).abs() >= 1e-9);
+    let is_valid = |&v: &f64| v.is_finite() && Some(v) != nodata;
     samples
         .axis_iter(Axis(0))
         .map(|band| match mask {
@@ -277,16 +276,19 @@ fn summarize_band<Samples: Iterator<Item = f64>>(
         && moments.mean.is_finite()
         && moments.m2.is_finite()
     {
-        let span = span.max(1e-12);
-        for v in valid_samples() {
-            count_sample(&mut counts, (v - min) / span);
+        if span == 0.0 {
+            counts[0] = moments.count;
+        } else {
+            for v in valid_samples() {
+                count_sample(&mut counts, (v - min) / span);
+            }
         }
         (moments.mean, moments.stddev())
     } else {
         let crosses_zero = min < 0.0 && max > 0.0;
         let factor = if span.is_finite() { 1.0 } else { 0.5 };
         let hist_min = min * factor;
-        let hist_span = (max * factor - hist_min).max(1e-12);
+        let hist_span = max * factor - hist_min;
         let center = 0.0_f64.clamp(min, max);
         let scale = (max - center).max(center - min);
         let weight = sum_weight(u128::from(moments.count));
@@ -675,6 +677,25 @@ mod tests {
             counts: vec![0, 0],
         };
         assert_eq!(h.quantile(50.0), 5.0);
+    }
+
+    #[test]
+    fn band_stats_keep_samples_close_to_nodata() {
+        let values = ndarray::array![[[0., 5e-10, 2e-9]]];
+        let stats = &band_stats_from_f64(&values, Some(0.), 2)[0];
+        assert_eq!(stats.min, 5e-10);
+        assert_eq!(stats.histogram.counts, [1, 1]);
+        assert!((stats.mean - 1.25e-9).abs() < 1e-24);
+    }
+
+    #[test]
+    fn tiny_nonconstant_ranges_use_the_full_histogram() {
+        for (lo, hi) in [(0., 1e-13), (-1e-13, 0.), (0., f64::from_bits(1))] {
+            let values = ndarray::array![[[lo, hi]]];
+            let h = &band_stats_from_f64(&values, None, 2)[0].histogram;
+            assert_eq!(h.counts, [1, 1]);
+            assert_eq!(h.quantile(100.), hi);
+        }
     }
 
     #[test]

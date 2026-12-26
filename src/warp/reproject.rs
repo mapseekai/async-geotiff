@@ -235,7 +235,10 @@ fn warp_bands(
         })
         .collect();
 
-    use rayon::prelude::*;
+    use rayon::{
+        iter::{IndexedParallelIterator, ParallelIterator},
+        slice::ParallelSliceMut,
+    };
     let is_average = matches!(resampling, Resampling::Average);
     let footprint_corners = matches!(resampling, Resampling::Average | Resampling::Mode)
         .then(|| {
@@ -386,7 +389,12 @@ fn warp_bands(
                             corners[bottom],
                         ];
                         if is_average {
-                            resampling.sample_average_polygon(&band, footprint, f64::NAN)
+                            resampling.sample_average_polygon_at(
+                                &band,
+                                footprint,
+                                Some((sc, sr)),
+                                f64::NAN,
+                            )
                         } else {
                             resampling.sample_mode_polygon(&band, footprint, (sc, sr), f64::NAN)
                         }
@@ -418,7 +426,13 @@ fn warp_bands(
         bbox: dst_bbox,
         crs: dst_crs.clone(),
         transform: dst_transform,
-        nodata: if selected.is_some() { None } else { src.nodata },
+        // Interpolation may legitimately produce the source sentinel. Its
+        // validity has already been consumed into the output mask.
+        nodata: if selected.is_none() && resampling == Resampling::Nearest {
+            src.nodata
+        } else {
+            None
+        },
     })
 }
 
@@ -489,7 +503,10 @@ fn sample_nearest_native<T: Copy + Default + Into<f64> + Send + Sync>(
     nodata: Option<f64>,
     fill: T,
 ) -> (Array3<T>, Array2<bool>) {
-    use rayon::prelude::*;
+    use rayon::{
+        iter::{IndexedParallelIterator, ParallelIterator},
+        slice::ParallelSliceMut,
+    };
     let (height, width) = (coords.len(), coords[0].len());
     let (src_h, src_w) = (source.shape()[1], source.shape()[2]);
     let mut output = Array3::from_elem((selected.len(), height, width), fill);
@@ -795,7 +812,10 @@ fn resize_bands<T: bytemuck::Pod + Default + Send + Sync>(
 ) -> AgResult<Array3<T>> {
     use fast_image_resize as fr;
     use ndarray::Axis;
-    use rayon::prelude::*;
+    use rayon::{
+        iter::{IndexedParallelIterator, ParallelIterator},
+        slice::ParallelSliceMut,
+    };
     let bands = src_arr.shape()[0];
     let src_h = src_arr.shape()[1];
     let src_w = src_arr.shape()[2];
@@ -851,6 +871,31 @@ fn resize_bands<T: bytemuck::Pod + Default + Send + Sync>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn average_upsampling_uses_the_projected_pixel_center() {
+        let src = ImageData {
+            pixels: PixelData::F64(ndarray::array![[[10.], [90.]]]),
+            mask: None,
+            nodata: None,
+            crs: Crs::epsg(3857),
+            transform: GeoTransform::from_gdal(&[0., 500_000., 0., 16_375_000., 0., -500_000.]),
+            bbox: Bbox::new(0., 15_375_000., 500_000., 16_375_000.),
+        };
+        for method in [Resampling::Nearest, Resampling::Average, Resampling::Mode] {
+            let dst = warp(
+                &src,
+                &Crs::epsg(4326),
+                Bbox::new(0., -90., 180., 90.),
+                256,
+                256,
+                method,
+            )
+            .unwrap();
+            assert!(dst.mask.unwrap()[[13, 0]]);
+            assert_eq!(dst.pixels.as_f64()[[0, 13, 0]], 90., "{method:?}");
+        }
+    }
+
     #[test]
     fn mode_warp_uses_exact_rotated_and_sheared_footprints() {
         for (values, transform, bbox) in [

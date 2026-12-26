@@ -4,7 +4,7 @@ use crate::bounds::GeoTransform;
 use crate::crs::Crs;
 use crate::error::{AgError, AgResult};
 use crate::io::cog::CogReader;
-use crate::warp::projection::with_cached_projector;
+use crate::warp::projection::convert_batch;
 
 /// Pixel value(s) sampled at a coordinate.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,16 +14,16 @@ pub struct PointValue {
     /// promoting Alpha to a mask removes that band and preserves the order of
     /// the others. Values are raw decoded samples cast to f64, without scale/offset.
     pub values: Vec<f64>,
-    /// `false` when the pixel is masked or any returned band equals the dataset
-    /// nodata sentinel; `true` otherwise.
+    /// `false` when the pixel is masked or any returned band is non-finite
+    /// or equals the dataset nodata sentinel; `true` otherwise.
     pub is_valid: bool,
 }
 
 /// Reproject `(x, y)` from `coord_crs` to `src_crs`, map to an integer level-0
 /// pixel via `transform.inverse()`, and bounds-check against `(width, height)`.
 /// Returns `Ok(None)` if the point is outside the extent or the projection's
-/// valid domain. Non-identity projection uses the blocking thread's cached
-/// projector; it is created and dropped without crossing an await.
+/// valid domain. The shared batch converter handles Web Mercator
+/// without PROJ and uses the blocking thread's projector for other CRSs.
 fn coord_to_pixel(
     x: f64,
     y: f64,
@@ -33,20 +33,14 @@ fn coord_to_pixel(
     width: u32,
     height: u32,
 ) -> AgResult<Option<(i64, i64)>> {
-    // 1) Reproject to source CRS (skip when equal). Projector is !Send but we
-    //    never await here, so it is created and dropped within this fn.
-    let (sx, sy) = if coord_crs == src_crs {
-        (x, y)
-    } else {
-        let mut pts = [(x, y)];
-        match with_cached_projector(coord_crs, src_crs, |projector| projector.convert(&mut pts)) {
-            Ok(()) => pts[0],
-            Err(AgError::ProjectionDomain(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        }
+    let mut pts = [(x, y)];
+    let (sx, sy) = match convert_batch(coord_crs, src_crs, &mut pts) {
+        Ok(()) => pts[0],
+        Err(AgError::ProjectionDomain(_)) => return Ok(None),
+        Err(e) => return Err(e),
     };
 
-    // 2) World → fractional pixel.
+    // World → fractional pixel.
     let inv = transform
         .inverse()
         .ok_or_else(|| AgError::Warp("source GeoTransform not invertible".into()))?;
@@ -156,25 +150,10 @@ impl CogReader {
             values.push(pixels[[b, 0, 0]]);
         }
 
-        // Validity: mask says invalid, or any selected band hits nodata.
-        let mut is_valid = true;
-        if let Some(m) = &image.mask {
-            if !m[[0, 0]] {
-                is_valid = false;
-            }
-        }
-        if is_valid {
-            if let Some(nd) = image.nodata {
-                let hit = if nd.is_nan() {
-                    values.iter().any(|v| v.is_nan())
-                } else {
-                    values.iter().any(|v| *v == nd || (v - nd).abs() < 1e-9)
-                };
-                if hit {
-                    is_valid = false;
-                }
-            }
-        }
+        let is_valid = image.mask.as_ref().is_none_or(|mask| mask[[0, 0]])
+            && values
+                .iter()
+                .all(|&value| value.is_finite() && Some(value) != image.nodata);
 
         Ok(Some(PointValue { values, is_valid }))
     }
@@ -186,7 +165,6 @@ mod tests {
     use crate::bounds::GeoTransform;
     use crate::crs::Crs;
 
-    #[cfg(feature = "proj")]
     #[tokio::test]
     async fn point_projection_obeys_cpu_budget_and_queued_cancellation() {
         use crate::request::{RequestLimiter, RequestOptions};
@@ -335,26 +313,46 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "proj")]
     #[tokio::test]
     async fn point_reprojects_lonlat_onto_non_4326_dataset() {
-        // Fixture is EPSG:3857; querying in lon/lat (4326) forces the
-        // reprojection branch in `coord_to_pixel` (cached Projector + convert),
-        // unlike the 4326 fixture where the equal-CRS short-circuit fires.
         use object_store::local::LocalFileSystem;
         let fs = std::sync::Arc::new(LocalFileSystem::new_with_prefix(".").unwrap());
         let r = CogReader::open_object_store(fs, "tests/fixtures/projected.tif")
             .await
             .unwrap();
-        assert_ne!(r.src_crs(), &Crs::epsg(4326), "fixture should be non-4326");
-        let [w, s, e, n] = r.wgs84_bounds().unwrap();
-        let (lon, lat) = ((w + e) / 2.0, (s + n) / 2.0);
-        let pv = r
-            .point(lon, lat, &Crs::epsg(4326), &[])
+        let native = r
+            .point(1_116_444.9, 2_276_180.9, &Crs::epsg(3857), &[])
             .await
             .unwrap()
-            .expect("center lon/lat should reproject to an interior pixel");
-        assert!(!pv.values.is_empty());
+            .unwrap();
+        assert_eq!(native.values, [129., 190., 251.]);
+        let geographic = r
+            .point(
+                10.029195175472907,
+                20.026587943309806,
+                &Crs::epsg(4326),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(geographic, Some(native));
+        assert!(r
+            .point(10., 90., &Crs::epsg(4326), &[])
+            .await
+            .unwrap()
+            .is_none());
+        #[cfg(not(feature = "proj"))]
+        assert!(matches!(
+            r.point(1., 2., &Crs::epsg(32632), &[]).await,
+            Err(AgError::Warp(_))
+        ));
+
+        let r = rgb_reader().await;
+        let mut coords = [(10.0325, 20.0315)];
+        crate::warp::mercator::lonlat_to_mercator(&mut coords);
+        let [(x, y)] = coords;
+        let projected = r.point(x, y, &Crs::epsg(3857), &[]).await.unwrap().unwrap();
+        assert_eq!(projected.values, [129., 190., 251.]);
     }
 
     #[tokio::test]
@@ -371,30 +369,22 @@ mod tests {
     async fn point_validity_flag_is_consistent_and_masks_nodata() {
         let r = rgb_reader().await;
         let [w, s, e, n] = r.wgs84_bounds().unwrap();
-        // Sample a 20x20 grid over the dataset. Every returned PointValue must
-        // have 3 values. The fixture has nodata around its SW corner, so at
-        // least one returned point must be invalid — this strictly exercises
-        // the nodata→invalid masking path (a regression that always returned
-        // valid=true would fail here).
-        let mut saw_any = false;
-        let mut saw_invalid = false;
+        // generate.py sets the southwest quarter of each axis to NoData.
+        let mut valid = 0;
         for i in 0..20 {
             for j in 0..20 {
                 let lon = w + (e - w) * (i as f64 + 0.5) / 20.0;
                 let lat = s + (n - s) * (j as f64 + 0.5) / 20.0;
-                if let Some(pv) = r.point(lon, lat, &Crs::epsg(4326), &[]).await.unwrap() {
-                    saw_any = true;
-                    assert_eq!(pv.values.len(), 3);
-                    if !pv.is_valid {
-                        saw_invalid = true;
-                    }
-                }
+                let pv = r
+                    .point(lon, lat, &Crs::epsg(4326), &[])
+                    .await
+                    .unwrap()
+                    .expect("every grid point is inside the fixture");
+                assert_eq!(pv.values.len(), 3);
+                assert_eq!(pv.is_valid, i >= 5 || j >= 5, "grid point ({i}, {j})");
+                valid += usize::from(pv.is_valid);
             }
         }
-        assert!(saw_any, "at least one interior grid point should be inside");
-        assert!(
-            saw_invalid,
-            "fixture has nodata; at least one grid point must be masked invalid"
-        );
+        assert_eq!(valid, 375);
     }
 }

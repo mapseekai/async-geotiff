@@ -187,6 +187,8 @@ async fn compute(
     let mut reducer: Option<
         crate::mosaic::selection::Reducer<crate::mosaic::selection::NonEmptyReducer>,
     > = None;
+    #[cfg(feature = "mosaic")]
+    let mut median_bytes = 0;
     let mut single = None;
     for reader in readers {
         context.check()?;
@@ -251,9 +253,15 @@ async fn compute(
             let (selection, rank) = (config.selection(), config.rank_channel_index);
             // Median retains each input grid, so reserve that memory explicitly.
             if selection == crate::mosaic::PixelSelection::Median {
-                context = context.with_work_reservation(
-                    budget.try_reserve(channels * (GRID_SIZE as u64).pow(2) * 9)?,
-                );
+                let total = crate::mosaic::median_retained_bytes(
+                    median_bytes,
+                    warped.pixels.bands(),
+                    warped.pixels.height(),
+                    warped.pixels.width(),
+                )?;
+                context = context
+                    .with_work_reservation(budget.try_reserve((total - median_bytes) as u64)?);
+                median_bytes = total;
             }
             let permit = cpu.acquire().await?;
             (reducer, context) = tokio::task::spawn_blocking(move || {

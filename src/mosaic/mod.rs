@@ -18,6 +18,7 @@ pub use stac::StacSource;
 
 use bytes::Bytes;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -356,8 +357,12 @@ impl<S: MosaicSource> MosaicTiler<S> {
             )));
         }
         let mut reducer: Option<Reducer<NonEmptyReducer>> = None;
+        // Keep the discovery reservation and snapshot handles alive across
+        // both stages, even if the shared pool evicts or invalidates a reader.
+        let discovered_statistics;
+        let mut pinned = HashMap::new();
         let raster = if needs_statistics {
-            let discovered_statistics = self
+            discovered_statistics = self
                 .source
                 .statistics_assets_with_options(&discovery_options)
                 .await?;
@@ -371,7 +376,14 @@ impl<S: MosaicSource> MosaicTiler<S> {
             let mut readers = Vec::with_capacity(statistics_assets.len());
             for asset in statistics_assets {
                 context.check()?;
-                readers.push(self.pool.get_or_open(&asset.url, &asset.source_id).await?);
+                let key = (asset.url.as_str(), asset.source_id.as_str());
+                let reader = match pinned.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(self.pool.get_or_open(key.0, key.1).await?)
+                    }
+                };
+                readers.push(Arc::clone(reader));
             }
             crate::style::statistics::resolve(
                 style,
@@ -399,9 +411,14 @@ impl<S: MosaicSource> MosaicTiler<S> {
             context.check()?;
             let asset_futures = chunk.iter().map(|asset| {
                 let context = &asset_request;
+                let pinned = &pinned;
                 async move {
                     context.check()?;
-                    let reader = self.pool.get_or_open(&asset.url, &asset.source_id).await?;
+                    let key = (asset.url.as_str(), asset.source_id.as_str());
+                    let reader = match pinned.get(&key) {
+                        Some(reader) => Arc::clone(reader),
+                        None => self.pool.get_or_open(key.0, key.1).await?,
+                    };
                     context.check()?;
                     let bands = u64::from(reader.data_ifd(0)?.samples_per_pixel())
                         .max(style.raster.mosaic_band_count() as u64);
@@ -522,7 +539,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
     }
 }
 
-fn median_retained_bytes(
+pub(crate) fn median_retained_bytes(
     current: usize,
     bands: usize,
     height: usize,
@@ -748,6 +765,13 @@ mod tests {
 
     #[test]
     fn median_budget_counts_all_chunks_and_checks_overflow() {
+        // Nine RGB statistics grids fit, a tenth would retain 270 MiB.
+        let mut retained = 0;
+        for _ in 0..9 {
+            retained = median_retained_bytes(retained, 3, 1024, 1024).unwrap();
+        }
+        assert_eq!(retained, 243 * 1024 * 1024);
+        assert!(median_retained_bytes(retained, 3, 1024, 1024).is_err());
         let first = median_retained_bytes(0, 3, 2048, 2048).unwrap();
         let second = median_retained_bytes(first, 3, 2048, 2048).unwrap();
         assert!(median_retained_bytes(second, 3, 2048, 2048).is_err());

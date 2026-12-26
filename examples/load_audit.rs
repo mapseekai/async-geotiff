@@ -316,26 +316,62 @@ mod workload {
             "get_count":get_count,"http_before":before,"http_after":after,"cache_before":cache_before,"cache_after":cache_json(&cache),"cold_request_caches":cold_caches,"work_budget":work_json()})
     }
 
-    async fn run_cancellation(base: &str, http: &HttpMetrics, concurrency: usize) -> Value {
+    fn check_abort(result: Result<AgResult<usize>, tokio::task::JoinError>) -> Result<(), String> {
+        match result {
+            Err(err) if err.is_cancelled() => Ok(()),
+            Err(err) => Err(format!("read task failed during abort: {err}")),
+            Ok(Err(err)) => Err(format!("read returned an error before abort: {err}")),
+            Ok(Ok(_)) => Err("read completed before abort".into()),
+        }
+    }
+
+    async fn run_cancellation(
+        base: &str,
+        http: &HttpMetrics,
+        concurrency: usize,
+    ) -> Result<Value, String> {
         let cache = BlockCache::new(BlockCacheConfig::default());
         let renderer = Arc::new(Renderer::create(base, false, cache.clone()).await.unwrap());
         http.delay_ms.store(100, Ordering::Relaxed);
         let before = http.snapshot();
+        let initial_gets = http.requests_started.load(Ordering::Relaxed);
+        let started = Instant::now();
         let mut jobs = JoinSet::new();
         for _ in 0..concurrency {
             let renderer = renderer.clone();
             jobs.spawn(async move { renderer.measure_tile(fixture_center_coord(), &TileStyle::from_raster_query("version=3.0&type=gray&bidx=1&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22mean%22%2C%22stage%22%3A%22after_channels%22%7D%7D").unwrap()).await });
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let at_abort = tokio::time::timeout(Duration::from_secs(5), async {
+            while http.requests_started.load(Ordering::Relaxed) == initial_gets
+                || http.active_requests.load(Ordering::Relaxed) == 0
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            http.snapshot()
+        })
+        .await;
+        let elapsed = started.elapsed().as_secs_f64() * 1000.;
         jobs.abort_all();
-        while jobs.join_next().await.is_some() {}
-        let at_abort = http.snapshot();
+        let mut cancelled = 0;
+        while let Some(result) = jobs.join_next().await {
+            check_abort(result)?;
+            cancelled += 1;
+        }
+        let at_abort = at_abort.map_err(|_| "no active GET observed before abort")?;
+        if at_abort["active"] == 0 {
+            return Err("GET ended before abort".into());
+        }
         let cache_at_abort = cache_json(&cache);
         tokio::time::sleep(Duration::from_millis(250)).await;
         cache.flush_and_count().await;
         http.delay_ms.store(2, Ordering::Relaxed);
-        json!({"scenario":"abort_single_read","concurrency":concurrency,"server_delay_ms":100,"abort_after_ms":20,"settle_ms":250,
-            "http_before":before,"http_at_abort":at_abort,"http_after_settle":http.snapshot(),"cache_at_abort":cache_at_abort,"cache_after_settle":cache_json(&cache)})
+        if http.active_requests.load(Ordering::Relaxed) != 0 {
+            return Err("GET still active after abort settlement".into());
+        }
+        Ok(
+            json!({"scenario":"abort_single_read","concurrency":concurrency,"cancelled":cancelled,"server_delay_ms":100,"abort_after_ms":elapsed,"settle_ms":250,
+            "http_before":before,"http_at_abort":at_abort,"http_after_settle":http.snapshot(),"cache_at_abort":cache_at_abort,"cache_after_settle":cache_json(&cache)}),
+        )
     }
 
     async fn run_controlled_stop(
@@ -457,6 +493,22 @@ mod workload {
             "http_before":before,"http_after":http.snapshot(),"cache_after":cache_json(&cache)})
     }
 
+    fn features() -> Vec<&'static str> {
+        [
+            ("default", cfg!(feature = "default")),
+            ("proj", cfg!(feature = "proj")),
+            ("mosaic", cfg!(feature = "mosaic")),
+            ("stac", cfg!(feature = "stac")),
+            ("jpeg", cfg!(feature = "jpeg")),
+            ("webp", cfg!(feature = "webp")),
+            ("perf-tracing", cfg!(feature = "perf-tracing")),
+            ("tokio-console", cfg!(feature = "tokio-console")),
+        ]
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect()
+    }
+
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let samples = std::env::args()
             .nth(1)
@@ -489,7 +541,7 @@ mod workload {
                 run_scenario(&base, &http, name, is_mosaic, is_cold, samples, concurrency).await,
             );
         }
-        results.push(run_cancellation(&base, &http, concurrency).await);
+        results.push(run_cancellation(&base, &http, concurrency).await?);
         for is_mosaic in [false, true] {
             results.push(run_controlled_stop(&base, &http, false, is_mosaic).await);
             results.push(run_controlled_stop(&base, &http, true, is_mosaic).await);
@@ -499,9 +551,25 @@ mod workload {
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &json!({"fixture":"rgb_deflate.tif","fixture_bytes":TIFF.len(),"runtime_worker_threads":4,"server_delay_ms":2,"results":results})
+                &json!({"features":features(),"fixture":"rgb_deflate.tif","fixture_bytes":TIFF.len(),"runtime_worker_threads":4,"server_delay_ms":2,"results":results})
             )?
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::check_abort;
+
+        #[tokio::test]
+        async fn only_cancelled_reads_count_as_aborted() {
+            assert!(check_abort(Ok(Ok(1))).is_err());
+            assert!(check_abort(Ok(Err(async_geotiff::error::AgError::Overloaded))).is_err());
+            let panicked = tokio::spawn(async { panic!("read failed") });
+            assert!(check_abort(panicked.await).is_err());
+            let pending = tokio::spawn(std::future::pending());
+            pending.abort();
+            check_abort(pending.await).unwrap();
+        }
     }
 }

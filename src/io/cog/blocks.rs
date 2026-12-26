@@ -13,6 +13,7 @@ use crate::error::{AgError, AgResult};
 use crate::io::block_cache::{
     BlockCache, BlockKey, BlockKind, Claim, DecodedBlock, InflightGuard, PendingBlock,
 };
+use crate::io::snapshot::transport_error;
 use crate::io::window::{IfdInfo, ValidatedIfd};
 #[cfg(feature = "perf-tracing")]
 use crate::perf::duration_ms;
@@ -49,19 +50,6 @@ pub(super) fn ring_coords(
         }
     }
     out
-}
-
-/// Drop the transport error entirely for HTTP readers: its Display and source
-/// can contain the complete signed URL. Local/store errors retain diagnostics.
-pub(super) fn transport_error(error: &async_tiff::error::AsyncTiffError, redact: bool) -> AgError {
-    if let Some(resource) = crate::io::snapshot::resource_error(error) {
-        return resource;
-    }
-    if redact {
-        AgError::Tiff("HTTP range request failed".into())
-    } else {
-        AgError::Tiff(format!("fetch_tiles: {error}"))
-    }
 }
 
 fn block_decode_error(error: Arc<AgError>) -> AgError {

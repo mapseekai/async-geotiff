@@ -10,6 +10,28 @@ called out explicitly under a **⚠️ BREAKING** marker.
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep mosaic statistics and tile reads on the same asset snapshots. Invalidate
+  pending opens and let waiters retry under their own deadlines. Enforce the
+  256 MiB Median retention limit on statistics grids as well as tile inputs.
+- Honor caller cancellation at stage boundaries. Preserve range-read failures
+  during TIFF directory checks and omit the STAC endpoint from startup logs.
+- Keep valid interpolated sentinel values visible. Reject non-finite expression
+  intermediates, use the projected pixel center for Average upsampling, and
+  return no tile when only the sampling halo intersects the source.
+- Use built-in Web Mercator transforms for point queries without PROJ. Compare
+  NoData exactly, and preserve histogram endpoints for tiny sample ranges.
+- Skip unused integer RGB lookup tables and reuse resolved stretch parameters.
+- Pin `object_store` to 0.14.2 for Rust 1.92 consumers. Downstream manifests
+  requiring 0.14.3 must adjust that constraint.
+
+### Deprecated
+
+- `CogReader::open_with_reader` cannot satisfy the default validator policy.
+  Use `open_object_store`, or explicitly select `SnapshotPolicy::AssumeImmutable`
+  on the builder when the caller guarantees immutable bytes.
+
 ## [0.14.2] - 2026-12-13
 
 ### Fixed

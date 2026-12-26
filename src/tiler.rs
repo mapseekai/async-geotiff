@@ -160,6 +160,17 @@ impl TileWindow {
             }
         }
 
+        // A kernel halo supplies neighbours only for an intersecting tile.
+        let (raw_col, raw_row, raw_width, raw_height) = Tiler::clamp_window(
+            (image_width, image_height),
+            raw_col,
+            raw_row,
+            raw_width,
+            raw_height,
+        )?;
+        if raw_width == 0 || raw_height == 0 {
+            return Ok(None);
+        }
         let halo = match kernel {
             crate::warp::resampler::Resampling::Lanczos => 3,
             crate::warp::resampler::Resampling::Cubic
@@ -167,25 +178,15 @@ impl TileWindow {
             crate::warp::resampler::Resampling::Nearest => 0,
             _ => 1,
         };
-        let raw = (
-            raw_col
-                .checked_sub(halo)
-                .ok_or_else(|| AgError::Warp("column halo overflow".into()))?,
-            raw_row
-                .checked_sub(halo)
-                .ok_or_else(|| AgError::Warp("row halo overflow".into()))?,
-            raw_width
-                .checked_add(2 * halo as u64)
-                .ok_or_else(|| AgError::Warp("width halo overflow".into()))?,
-            raw_height
-                .checked_add(2 * halo as u64)
-                .ok_or_else(|| AgError::Warp("height halo overflow".into()))?,
-        );
-        let (col, row, width, height) =
-            Tiler::clamp_window((image_width, image_height), raw.0, raw.1, raw.2, raw.3)?;
-        if width == 0 || height == 0 {
-            return Ok(None);
-        }
+        // The intersected endpoints are in 0..=u32::MAX. Adding up to
+        // three pixels on either side cannot overflow these wider types.
+        let expand = |start: i64, length: u64, limit: u32| {
+            let left = (start - halo).max(0);
+            let right = (start as u64 + length + halo as u64).min(u64::from(limit));
+            (left, right - left as u64)
+        };
+        let (col, width) = expand(raw_col, raw_width, image_width);
+        let (row, height) = expand(raw_row, raw_height, image_height);
         Ok(Some(Self {
             level,
             col,

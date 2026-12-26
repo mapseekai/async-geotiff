@@ -4,15 +4,18 @@
 
 纯 Rust 异步库，用于读取云优化 GeoTIFF（COG）并按 Raster Style 3.0 规范渲染 XYZ 地图瓦片。
 
-**不依赖 GDAL。** 栅格 I/O 使用 [`async-tiff`](https://docs.rs/async-tiff) 和 [`object_store`](https://docs.rs/object_store)；通用重投影使用 [`proj`](https://docs.rs/proj)（依赖系统 `libproj`，通过 Cargo feature 启用）；仿射变换使用 [`raffine`](https://docs.rs/raffine)；色带使用 [`colorous`](https://docs.rs/colorous)；重采样使用 [`fast_image_resize`](https://docs.rs/fast_image_resize)；图像编码使用 [`image`](https://docs.rs/image)。
+**不依赖 GDAL。** 栅格 I/O 使用 [`async-tiff`](https://docs.rs/async-tiff) 和 [`object_store`](https://docs.rs/object_store)；通用重投影使用 [`proj`](https://docs.rs/proj)（按 feature 启用，可使用系统库或源码构建）；仿射变换使用 [`raffine`](https://docs.rs/raffine)；色带使用 [`colorous`](https://docs.rs/colorous)；重采样使用 [`fast_image_resize`](https://docs.rs/fast_image_resize)；图像编码使用 [`image`](https://docs.rs/image)。
 
 ## 构建要求
 
 - Rust >= 1.92（与 `Cargo.toml` 中的 `rust-version` 一致）。
-- 默认的 `proj` feature 需要系统安装 `libproj` 9.x：
-  - macOS：`brew install proj`
-  - Debian/Ubuntu：`apt install libproj-dev libsqlite3-dev libtiff-dev clang`
+- 为支持 Rust 1.92，本库固定使用 `object_store` 0.14.2。0.14.3 要求 Rust 1.95。下游如强制指定 0.14.3，需先调整版本约束。
+- 默认启用 `proj`。锁定的 `proj-sys` 0.28.0 通过 `pkg-config` 查找 `libproj` ≥ 9.9.0。未找到匹配版本时会编译随附的 PROJ 源码，需要 C/C++ 工具链、CMake ≥ 3.22.1、SQLite ≥ 3.11 开发文件和 `sqlite3` 命令行工具。
+  - macOS：`brew install proj pkg-config cmake sqlite`
+  - Debian/Ubuntu：`apt install libproj-dev pkg-config cmake libsqlite3-dev sqlite3 libtiff-dev libcurl4-openssl-dev clang libclang-dev`
 - 不使用原生 PROJ 构建：`cargo build --no-default-features`（保留同坐标系瓦片以及内置的 EPSG:4326 <-> EPSG:3857 路径）。
+
+优先用 `CogReader::open_object_store` 打开可验证版本的对象。已弃用的 `CogReader::open_with_reader` 无法验证源版本，始终返回错误。只有调用方保证数据不可变时才可用 `CogReader::builder().snapshot_policy(SnapshotPolicy::AssumeImmutable).open(reader).await`。
 
 ## 快速开始
 
@@ -182,10 +185,10 @@ CPU 密集型的解码、拼接、重投影和渲染任务在异步信号量保�
 
 库只发出 [`tracing`](https://docs.rs/tracing) span，不依赖 OpenTelemetry。
 
-**Span：** `Tiler::tile` 和 `CogReader::read_window` 带有 `#[tracing::instrument]`（包含 source ID、瓦片坐标、概览层级与输出格式），可通过 `tracing-opentelemetry` 导出：
+`CogReader::read_window` 默认记录 `level`、`col_off`、`row_off`、`width` 和 `height`。启用 `perf-tracing` 后，`Tiler::tile` 还会记录 `tms`、`z`、`x`、`y` 和 `format`。直接调用 `tile_with_options` 会跳过该瓦片 span。两处均不添加源 ID。宿主应用可通过 `tracing-opentelemetry` 导出。
 
 ```rust
-use tracing_subscriber::prelude::*;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 tracing_subscriber::registry()
     .with(tracing_subscriber::EnvFilter::new("async_geotiff=info"))
     .with(tracing_opentelemetry::layer().with_tracer(tracer))

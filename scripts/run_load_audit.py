@@ -57,6 +57,7 @@ def main():
     peak_rss_bytes = usage.ru_maxrss if platform.system() == "Darwin" else usage.ru_maxrss * 1024
     def capture_stdout(*cmd_args):
         return subprocess.check_output(cmd_args, text=True).strip()
+    workload = json.loads(output)
     report = {
         "measured_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "platform": platform.platform(), "machine": platform.machine(),
@@ -64,13 +65,13 @@ def main():
         "git_head": capture_stdout("git", "rev-parse", "HEAD"),
         "git_status_porcelain": capture_stdout("git", "status", "--porcelain"),
         "binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-        "profile_label": args.profile, "features": "default + mosaic", "command": command,
+        "profile_label": args.profile, "features": workload.get("features", "unknown"), "command": command,
         "fixture_sha256": hashlib.sha256((root / "tests/fixtures/rgb_deflate.tif").read_bytes()).hexdigest(),
         "zlib_runtime": zlib.ZLIB_RUNTIME_VERSION,
         "peak_rss_bytes": peak_rss_bytes, "rss_method": "wait4 child ru_maxrss (Darwin bytes; Linux KiB converted)",
         "process_wall_seconds": elapsed_seconds,
         "process_user_seconds": usage.ru_utime, "process_system_seconds": usage.ru_stime,
-        "workload": json.loads(output), "stderr": stderr_text,
+        "workload": workload, "stderr": stderr_text,
         "limits": "Synthetic 64x64 Deflate source; local loopback with injected delay; one bounded run, not production capacity or a memory proof.",
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

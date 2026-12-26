@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use object_store::ObjectStore;
+use tokio::sync::OnceCell;
 
 use crate::blocking::CpuLimiter;
 use crate::error::{AgError, AgResult};
@@ -64,12 +65,14 @@ fn format_open_error(key: &str, is_http: bool, error: &AgError) -> AgError {
 
 static NEXT_POOL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+type ReaderSlot = Arc<OnceCell<Arc<CogReader>>>;
+
 #[derive(Clone)]
 pub struct ReaderPool {
     work_budget: crate::work_budget::WorkBudget,
     namespace: u64,
     read_limiter: Arc<tokio::sync::Semaphore>,
-    cache: moka::future::Cache<(String, String), Arc<CogReader>>,
+    cache: moka::future::Cache<(String, String), ReaderSlot>,
     block_cache: BlockCache,
     /// One CPU-job limiter shared by every reader the pool opens, so the whole
     /// mosaic (all assets + their tilers + the final composite render) is bound
@@ -177,55 +180,54 @@ impl ReaderPool {
     /// Get the cached reader for `key`, opening it on first use. In HTTP mode
     /// `key` is an HTTP URL; in object_store mode it is a decoded object key
     /// within the injected store. Concurrent first-opens for
-    /// the same `key` are coalesced by moka. The caller-supplied `source_id` is
+    /// the same identity share an in-flight open. Failed opens can be retried. The caller-supplied `source_id` is
     /// the immutable source version for this COG. Change it when bytes change.
     /// Cache identities also include the key and a private pool namespace;
     /// sharing a BlockCache shares its memory budget, not cross-pool entries.
     /// All readers share the pool's single [`BlockCache`] and [`CpuLimiter`].
     pub async fn get_or_open(&self, key: &str, source_id: &str) -> AgResult<Arc<CogReader>> {
-        // Fast path: hits dominate in steady state (adjacent tiles reuse the
-        // same COG), including its caller-supplied immutable version.
-        let cache_key = (key.to_owned(), source_id.to_owned());
-        if let Some(reader) = self.cache.get(&cache_key).await {
-            return Ok(reader);
-        }
-        self.cache
-            .try_get_with(cache_key, async {
-                let config = ReaderConfig {
-                    work_budget: self.work_budget.clone(),
-                    redact_transport_errors: matches!(self.backend, Backend::Http),
-                    source_id: format!(
-                        "pool:{}:{}:{source_id}:{key}",
-                        self.namespace,
-                        source_id.len()
-                    ),
-                    block_cache: self.block_cache.clone(),
-                    cpu_limiter: Some(self.cpu.clone()),
-                    read_limiter: Some(self.read_limiter.clone()),
-                    ..ReaderConfig::default()
-                };
-                let builder = CogReader::builder().reader_config(config);
-                let reader = match &self.backend {
-                    Backend::Store(store) => {
-                        builder.open_object_store(Arc::clone(store), key).await?
-                    }
-                    Backend::Http => {
-                        let store = checked_http_store(key, &self.http_policy).await?;
-                        // Complete URL, including encoded path and credentials,
-                        // is the store base; no path reconstruction is needed.
-                        builder.open_object_store(store, "").await.map_err(|e| {
-                            // Transport errors may embed a normalized signed URL.
-                            crate::io::snapshot::resource_error(&e)
-                                .unwrap_or_else(|| AgError::Mosaic("HTTP asset read failed".into()))
-                        })?
-                    }
-                };
-                Ok::<_, AgError>(Arc::new(reader))
+        // Publish the slot before any I/O. Invalidation detaches it even when
+        // an open is in flight. Only successful readers are shared, so a
+        // waiter can retry under its own deadline if the first caller exits.
+        let slot = self
+            .cache
+            .get_with((key.to_owned(), source_id.to_owned()), async {
+                Arc::new(OnceCell::new())
             })
-            .await
-            .map_err(|e: Arc<AgError>| {
-                format_open_error(key, matches!(self.backend, Backend::Http), e.as_ref())
-            })
+            .await;
+        slot.get_or_try_init(|| async {
+            let config = ReaderConfig {
+                work_budget: self.work_budget.clone(),
+                redact_transport_errors: matches!(self.backend, Backend::Http),
+                source_id: format!(
+                    "pool:{}:{}:{source_id}:{key}",
+                    self.namespace,
+                    source_id.len()
+                ),
+                block_cache: self.block_cache.clone(),
+                cpu_limiter: Some(self.cpu.clone()),
+                read_limiter: Some(self.read_limiter.clone()),
+                ..ReaderConfig::default()
+            };
+            let builder = CogReader::builder().reader_config(config);
+            let reader = match &self.backend {
+                Backend::Store(store) => builder.open_object_store(Arc::clone(store), key).await?,
+                Backend::Http => {
+                    let store = checked_http_store(key, &self.http_policy).await?;
+                    // Complete URL, including encoded path and credentials,
+                    // is the store base; no path reconstruction is needed.
+                    builder.open_object_store(store, "").await.map_err(|e| {
+                        // Transport errors may embed a normalized signed URL.
+                        crate::io::snapshot::resource_error(&e)
+                            .unwrap_or_else(|| AgError::Mosaic("HTTP asset read failed".into()))
+                    })?
+                }
+            };
+            Ok::<_, AgError>(Arc::new(reader))
+        })
+        .await
+        .cloned()
+        .map_err(|e| format_open_error(key, matches!(self.backend, Backend::Http), &e))
     }
 }
 
@@ -425,6 +427,90 @@ mod tests {
         let (first, second) = tokio::try_join!(first, second).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert!(Arc::ptr_eq(&first, &open().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn invalidating_an_inflight_open_detaches_its_reader() {
+        use object_store::{limit::LimitStore, memory::InMemory, path::Path, ObjectStoreExt};
+
+        let store = Arc::new(LimitStore::new(InMemory::new(), 1));
+        let pool = ReaderPool::builder(8)
+            .backend(Backend::Store(store.clone()))
+            .build();
+        let key = "asset.tif";
+        let path = Path::from(key);
+        store
+            .put(
+                &path,
+                bytes::Bytes::from_static(include_bytes!("../../tests/fixtures/rgb_nodata.tif"))
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let held_body = store.get(&path).await.unwrap();
+        let mut opening = std::pin::pin!(pool.get_or_open(key, "v"));
+        assert!(futures::poll!(opening.as_mut()).is_pending());
+        pool.invalidate(key, "v").await;
+        drop(held_body);
+        let old = opening.await.unwrap();
+        store
+            .put(
+                &path,
+                bytes::Bytes::from_static(include_bytes!("../../tests/fixtures/projected.tif"))
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let fresh = pool.get_or_open(key, "v").await.unwrap();
+        assert_ne!(old.src_crs(), fresh.src_crs());
+        assert!(Arc::ptr_eq(
+            &fresh,
+            &pool.get_or_open(key, "v").await.unwrap()
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_open_does_not_fail_a_healthy_waiter() {
+        use crate::request::{RequestLimiter, RequestOptions};
+        use std::time::Duration;
+        let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(".").unwrap());
+        let pool = ReaderPool::builder(8)
+            .backend(Backend::Store(store))
+            .build();
+        let key = "tests/fixtures/rgb_nodata.tif";
+        let slot = Arc::new(OnceCell::new());
+        pool.cache
+            .insert((key.into(), "v".into()), slot.clone())
+            .await;
+        let limiter = RequestLimiter::new(2);
+        let options = RequestOptions::default();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        // The initializer returns its own deadline error on the same poll
+        // that makes the timer ready. It is not simply dropped by timeout.
+        let mut owner =
+            std::pin::pin!(
+                limiter.run(Duration::from_secs(1), &options, |context| async {
+                    slot.get_or_try_init(|| async move {
+                        blocked.await.unwrap();
+                        context.check()?;
+                        panic!("expired initializer ran")
+                    })
+                    .await
+                    .cloned()
+                })
+            );
+        let mut waiter = std::pin::pin!(limiter.run(Duration::from_secs(30), &options, |_| pool
+            .get_or_open(key, "v")));
+        assert!(futures::poll!(owner.as_mut()).is_pending());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        release.send(()).unwrap();
+        assert!(matches!(owner.await, Err(AgError::DeadlineExceeded)));
+        let reader = waiter.await.unwrap();
+        assert!(Arc::ptr_eq(
+            &reader,
+            &pool.get_or_open(key, "v").await.unwrap()
+        ));
     }
 
     #[tokio::test]
