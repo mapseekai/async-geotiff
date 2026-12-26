@@ -4,15 +4,18 @@
 
 Pure-Rust async library for reading Cloud-Optimized GeoTIFFs (COGs) and rendering XYZ map tiles with Raster Style 3.0.
 
-**No GDAL.** Raster I/O uses [`async-tiff`](https://docs.rs/async-tiff) and [`object_store`](https://docs.rs/object_store). General reprojection uses [`proj`](https://docs.rs/proj) (system `libproj`, feature-gated). Affine transforms use [`raffine`](https://docs.rs/raffine), colormaps use [`colorous`](https://docs.rs/colorous), resampling uses [`fast_image_resize`](https://docs.rs/fast_image_resize), and image encoding uses [`image`](https://docs.rs/image).
+**No GDAL.** Raster I/O uses [`async-tiff`](https://docs.rs/async-tiff) and [`object_store`](https://docs.rs/object_store). General reprojection uses [`proj`](https://docs.rs/proj) (feature-gated, system or bundled PROJ). Affine transforms use [`raffine`](https://docs.rs/raffine), colormaps use [`colorous`](https://docs.rs/colorous), resampling uses [`fast_image_resize`](https://docs.rs/fast_image_resize), and image encoding uses [`image`](https://docs.rs/image).
 
 ## Build requirements
 
 - Rust >= 1.92 (matching `rust-version` in `Cargo.toml`).
-- Default `proj` feature requires system `libproj` 9.x:
-  - macOS: `brew install proj`
-  - Debian/Ubuntu: `apt install libproj-dev libsqlite3-dev libtiff-dev clang`
+- This crate pins `object_store` to 0.14.2 for Rust 1.92. Version 0.14.3 requires Rust 1.95. Downstream crates requiring 0.14.3 must adjust their constraints.
+- With the default `proj` feature, the locked `proj-sys` 0.28.0 probes for `libproj` ≥ 9.9.0 via `pkg-config`. If the probe fails, it builds the bundled PROJ source. That build needs a C/C++ toolchain, CMake ≥ 3.22.1, SQLite ≥ 3.11 development headers and the `sqlite3` CLI.
+  - macOS: `brew install proj pkg-config cmake sqlite`
+  - Debian/Ubuntu: `apt install libproj-dev pkg-config cmake libsqlite3-dev sqlite3 libtiff-dev libcurl4-openssl-dev clang libclang-dev`
 - Build without native PROJ: `cargo build --no-default-features` (keeps same-CRS tiles and the built-in EPSG:4326 <-> EPSG:3857 path).
+
+Prefer `CogReader::open_object_store` for versioned reads. The deprecated `CogReader::open_with_reader` always fails because it cannot verify the source. Only when you guarantee immutable bytes, use `CogReader::builder().snapshot_policy(SnapshotPolicy::AssumeImmutable).open(reader).await`.
 
 ## Quick start
 
@@ -182,10 +185,10 @@ See [production operation](https://async-geotiff.pages.dev/docs/guides/productio
 
 The library emits [`tracing`](https://docs.rs/tracing) spans only and has no OpenTelemetry dependency.
 
-**Spans:** `Tiler::tile` and `CogReader::read_window` carry `#[tracing::instrument]` spans (source ID, tile coordinates, overview level, format). Export via `tracing-opentelemetry`:
+`CogReader::read_window` records `col_off` and `row_off` by default. It declares `level`, `width` and `height` but leaves them empty. With `perf-tracing`, `Tiler::tile` also records `coord`, `tms`, `z`, `x`, `y` and `format`. Calling `tile_with_options` directly skips the tile span. Neither span adds a source ID. The host can export spans via `tracing-opentelemetry`.
 
 ```rust
-use tracing_subscriber::prelude::*;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 tracing_subscriber::registry()
     .with(tracing_subscriber::EnvFilter::new("async_geotiff=info"))
     .with(tracing_opentelemetry::layer().with_tracer(tracer))

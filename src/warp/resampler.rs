@@ -325,6 +325,16 @@ impl Resampling {
         corners: [(f64, f64); 4],
         fill: f64,
     ) -> f64 {
+        self.sample_average_polygon_at(band, corners, None, fill)
+    }
+
+    pub(super) fn sample_average_polygon_at(
+        self,
+        band: &BandView<'_>,
+        corners: [(f64, f64); 4],
+        center: Option<(f64, f64)>,
+        fill: f64,
+    ) -> f64 {
         if corners
             .iter()
             .any(|&(x, y)| !x.is_finite() || !y.is_finite())
@@ -343,6 +353,9 @@ impl Resampling {
             .fold(f64::NEG_INFINITY, f64::max);
         let (sc, sr) = ((xmin + xmax) * 0.5, (ymin + ymax) * 0.5);
         if xmax - xmin < 1.0 && ymax - ymin < 1.0 {
+            // Under nonlinear reprojection the projected pixel centre can
+            // differ from the midpoint of its footprint's bounding box.
+            let (sc, sr) = center.unwrap_or((sc, sr));
             return Self::Nearest.sample_masked(band, sc, sr, fill);
         }
         if corners[0].1 == corners[1].1

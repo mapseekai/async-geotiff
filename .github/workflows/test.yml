@@ -31,6 +31,11 @@ jobs:
         run: |
           python3 tests/fixtures/generate.py
           git diff --exit-code -- tests/fixtures
+          untracked=$(git ls-files --others --exclude-standard -- tests/fixtures)
+          if [ -n "$untracked" ]; then
+            printf 'Untracked fixtures\n%s\n' "$untracked"
+            exit 1
+          fi
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
       - name: Test viewer startup ordering

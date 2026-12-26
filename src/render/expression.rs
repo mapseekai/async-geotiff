@@ -73,25 +73,27 @@ pub fn max_band_index(rpn: &[Token]) -> Option<usize> {
 pub(crate) fn eval_rpn_with_stack(rpn: &[Token], bands: &[f64], stack: &mut Vec<f64>) -> f64 {
     stack.clear();
     for t in rpn {
-        match t {
-            Token::Num(n) => stack.push(*n),
-            Token::Band(i) => stack.push(bands.get(*i).copied().unwrap_or(f64::NAN)),
-            Token::Neg => {
-                let a = stack.pop().unwrap_or(f64::NAN);
-                stack.push(-a);
-            }
+        let value = match t {
+            Token::Num(n) => *n,
+            Token::Band(i) => bands.get(*i).copied().unwrap_or(f64::NAN),
+            Token::Neg => -stack.pop().unwrap_or(f64::NAN),
             op => {
                 let b = stack.pop().unwrap_or(f64::NAN);
                 let a = stack.pop().unwrap_or(f64::NAN);
-                stack.push(match op {
+                match op {
                     Token::Add => a + b,
                     Token::Sub => a - b,
                     Token::Mul => a * b,
                     Token::Div => a / b,
                     _ => f64::NAN,
-                });
+                }
             }
+        };
+        // A later operation (e.g. division by infinity) can mask an invalid input.
+        if !value.is_finite() {
+            return f64::NAN;
         }
+        stack.push(value);
     }
     stack.pop().unwrap_or(f64::NAN)
 }

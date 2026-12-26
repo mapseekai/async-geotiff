@@ -37,6 +37,38 @@ fn rendered_alphas(image: &ImageData, query: &str) -> Vec<u8> {
 }
 
 #[test]
+fn nested_division_invalidates_only_the_affected_pixel() {
+    let image = test_image(
+        PixelData::U8(ndarray::array![[[10, 10]], [[20, 20]], [[20, 10]]]),
+        None,
+    );
+    let query = "version=3.0&type=gray&expression=100%2Bb1%2F(b2%2F(b2-b3))";
+    let style = compile(&TileStyle::from_raster_query(query).unwrap()).unwrap();
+    let rgba = image::load_from_memory(&render(&image, &style).unwrap())
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(rgba.get_pixel(0, 0)[3], 0);
+    assert_eq!(rgba.get_pixel(1, 0).0, [105, 105, 105, 255]);
+}
+
+#[test]
+fn interpolated_sentinel_remains_visible_when_rendered_or_warped_again() {
+    use async_geotiff::warp::{warp, Resampling};
+    let mut src = test_image(PixelData::F64(ndarray::array![[[0., 2.], [0., 2.]]]), None);
+    src.nodata = Some(1.);
+    let query = "version=3.0&type=gray&bidx=1&method=linear&rescale=0,2";
+    let dst = warp(&src, &src.crs, src.bbox, 1, 1, Resampling::Bilinear).unwrap();
+    assert_eq!(dst.pixels.as_f64()[[0, 0, 0]], 1.);
+    assert_eq!(dst.nodata, None);
+    assert_eq!(rendered_alphas(&dst, query), [255]);
+    let again = warp(&dst, &dst.crs, dst.bbox, 2, 2, Resampling::Nearest).unwrap();
+    assert_eq!(rendered_alphas(&again, query), [255; 4]);
+    src.pixels = PixelData::F64(Array3::from_elem((1, 2, 2), 1.));
+    let empty = warp(&src, &src.crs, src.bbox, 1, 1, Resampling::Bilinear).unwrap();
+    assert_eq!(rendered_alphas(&empty, query), [0]);
+}
+
+#[test]
 fn fractional_nodata_does_not_mask_integer_rgb() {
     let img = test_image(
         PixelData::U8(Array3::from_shape_vec((3, 1, 1), vec![1, 100, 200]).unwrap()),

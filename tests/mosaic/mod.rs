@@ -73,9 +73,90 @@ async fn mosaic_with_nodata(shift: f64, invalid_unselected: bool) -> MosaicTiler
         .build()
 }
 
+const STATISTICS_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn statistical_style(selection: &str, stage: &str) -> TileStyle {
+    TileStyle::from_raster_query(&format!("version=3.0&type=rgb&bidx=2&bidx=3&bidx=1&method=minmax&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Ftile%2Fv1.0.0%2Fschema.json%22%2C%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Atile%22%3A%7B%22tilesize%22%3A64%7D%2C%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22{selection}%22%2C%22stage%22%3A%22{stage}%22%7D%7D")).unwrap()
+}
+
+#[tokio::test]
+async fn statistics_and_pixels_share_the_same_asset_snapshots() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    let store = Arc::new(InMemory::new());
+    let mut assets = Vec::new();
+    for (name, sample) in [("a", 10), ("b", 30)] {
+        store
+            .put(
+                &ObjectPath::from(name),
+                world_fixture(0., Some([sample; 3])).into(),
+            )
+            .await
+            .unwrap();
+        assets.push(AssetRef {
+            url: name.into(),
+            source_id: name.into(),
+            bbox: Bbox::new(-180., -90., 0., 90.),
+        });
+    }
+    let mosaic = MosaicTiler::builder(FixedAssetSource(assets))
+        .backend(Backend::Store(store.clone()))
+        .build();
+    let options = RequestOptions {
+        timeout: Some(STATISTICS_TIMEOUT),
+        ..Default::default()
+    };
+    let style = statistical_style("mean", "before_channels");
+    let render = async |style: &TileStyle| {
+        let bytes = mosaic
+            .tile_with_options(coord(), style, &options)
+            .await
+            .unwrap()
+            .unwrap();
+        image::load_from_memory(&bytes)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(32, 32)
+            .0
+    };
+    let mut tile = std::pin::pin!(render(&style));
+    // Stop polling once A's four level-zero blocks have been decoded for
+    // statistics. The tile phase has not started while B is still pending.
+    poll_fn(|cx| {
+        assert!(tile.as_mut().poll(cx).is_pending());
+        if mosaic.block_cache().stats().decoded >= 4 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    store
+        .put(
+            &ObjectPath::from("a"),
+            world_fixture(0., Some([110; 3])).into(),
+        )
+        .await
+        .unwrap();
+    mosaic.invalidate_asset("a", "a").await;
+    // Each snapshot has a constant mean, mapped to mid-gray by minmax.
+    // Applying the old stretch to new pixels would produce white.
+    assert_eq!(tile.await, [128, 128, 128, 255]);
+    assert_eq!(render(&style).await, [128, 128, 128, 255]);
+    // A constant image is mid-gray in either version. Read A without the
+    // statistical stretch to prove the next request sees its replacement.
+    let fixed = TileStyle::from_raster_query(
+        "version=3.0&type=rgb&bidx=1&bidx=2&bidx=3&method=linear&rescale=0,255",
+    )
+    .unwrap();
+    let first = mosaic_style(PixelSelection::First, &fixed);
+    assert_eq!(render(&first).await, [110, 110, 110, 255]);
+}
+
 #[tokio::test]
 async fn statistical_stretch_uses_complete_mosaic_after_both_stages() {
-    const STATISTICS_TIMEOUT: Duration = Duration::from_secs(120);
     let mosaic = mosaic_with_nodata(0.0, false).await;
     let options = RequestOptions {
         timeout: Some(STATISTICS_TIMEOUT),
@@ -83,7 +164,7 @@ async fn statistical_stretch_uses_complete_mosaic_after_both_stages() {
     };
     for stage in ["before_channels", "after_channels"] {
         for selection in ["first", "mean", "median"] {
-            let style=TileStyle::from_raster_query(&format!("version=3.0&type=rgb&bidx=2&bidx=3&bidx=1&method=minmax&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Ftile%2Fv1.0.0%2Fschema.json%22%2C%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Atile%22%3A%7B%22tilesize%22%3A64%7D%2C%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22{selection}%22%2C%22stage%22%3A%22{stage}%22%7D%7D")).unwrap();
+            let style = statistical_style(selection, stage);
             let bytes = mosaic
                 .tile_with_options(coord(), &style, &options)
                 .await

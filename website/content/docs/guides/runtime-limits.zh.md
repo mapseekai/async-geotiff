@@ -49,6 +49,6 @@ weight: 40
 ## 对象快照 {#snapshots}
 
 - **受管打开（`open_http`、`open_object_store`）：** 默认采用 `SnapshotPolicy::RequireValidator`，要求后端提供强 ETag 或不可变对象版本。条件读取与缓存键将元数据与像素固定到同一快照（本地 `LocalFileSystem` 受管打开同样提供 validator）；源变更时返回错误以避免混合版本瓦片，支持版本化的存储可继续返回固定旧版本。
-- **不透明 reader（`.open(reader)`）：** `ObjectReader` 不暴露条件读取能力，调用 `.open(reader)` 时必须显式设置 `.snapshot_policy(SnapshotPolicy::AssumeImmutable)`。这属于调用方不可变承诺而非库验证的一致性；优先使用受管打开。
+- 优先用 `CogReader::open_object_store` 打开可验证版本的对象。已弃用的 `CogReader::open_with_reader` 无法验证源版本，始终返回错误。只有调用方保证数据不可变时才可用 `CogReader::builder().snapshot_policy(SnapshotPolicy::AssumeImmutable).open(reader).await`。
 - **后端契约：** 一致性依赖后端提供真实 validator 与原子写入，无法检测复用旧 validator 修改字节的服务器或非原子原地文件写入。
-- **刷新与失效：** 不提供自动刷新。直接 reader 需重新打开以获取新 validator；镶嵌可调用 `invalidate_source(key, source_id)` 或使用新的源版本标识触发重开。已持有的 reader `Arc` 保持原快照（旧版本不可获取时未缓存读取报错）；新缓存键包含 validator 与文件大小，避免复用过期解码块。
+- 源发生变化后，直接 reader 需要重新打开。镶嵌可调用 `mosaic.invalidate_asset(key, source_id).await` 或提供新版本标识。失效后发起的打开会重新获取版本。单次请求会在统计与绘制阶段复用同一资产快照。旧版本不可用时，未缓存的读取会返回错误。

@@ -33,7 +33,8 @@ features = ["mosaic", "stac", "webp", "jpeg", "perf-tracing"]
 raster-style     = "=0.4.0"
 async-tiff        = "0.4.0"
 async-trait       = "0.1"
-object_store      = { version = "0.14", features = ["http", "aws"] }
+# 0.14.3 requires Rust 1.95 even when a downstream resolver ignores MSRV.
+object_store      = { version = "=0.14.2", features = ["http", "aws"] }
 tile-grid         = "0.6"
 proj              = { version = "0.32", optional = true }
 raffine           = "0.2"

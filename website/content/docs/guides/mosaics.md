@@ -104,7 +104,7 @@ STAC discovery limits and client configuration:
 
 - **Pagination and metadata caps:** Follows same-origin GET/POST pagination in server order with hard limits of **1 MiB** per response, **8 MiB** cumulative responses, **128 pages**, and **8 MiB** asset metadata. Exceeding any limit returns an error rather than partial results.
 - **Custom HTTP client:** For custom headers, proxies, or timeouts, pass an unbuilt `reqwest` 0.11 `ClientBuilder` to `StacSource::with_http_client_builder(api_url, builder, collections, asset_key)?`. `StacSource` keeps your settings, replaces the redirect policy with at most 10 same-origin hops (rejecting cross-origin redirects before sending credentials), and omits full URLs from transport errors. `StacSource::new` keeps its existing signature.
-- **Deprecated constructors:** `with_http_client` and `with_client` fail at discovery time because an already-built client's redirect policy cannot be replaced; move authentication headers and timeouts into a `ClientBuilder` and call `with_http_client_builder`.
+- A built client's redirect policy cannot be replaced. The deprecated `with_http_client` returns `Err` during construction. The source returned by `with_client` fails during discovery. Move authentication headers and timeouts to a `ClientBuilder` and call `with_http_client_builder`.
 
 ## HTTP asset access policy {#http-policy}
 
@@ -112,7 +112,7 @@ STAC discovery limits and client configuration:
 | --- | --- | --- |
 | Default | Public and private HTTP(S) hosts | Loopback, link-local, and cloud-metadata addresses |
 | `HttpAccessPolicy::strict()` | Public HTTPS hosts only | HTTP, private ranges, loopback, link-local, cloud-metadata |
-| `HttpAccessPolicy::permissive()` | Any HTTP(S) host (operator-controlled asset lists only) | None |
+| `HttpAccessPolicy::permissive()` | Operator-controlled HTTP(S) hosts, including loopback, link-local and private addresses | Unspecified addresses (`0.0.0.0`, `::`) |
 
 - The example server allows its own HTTP hostname to serve `/data` assets; all other hosts use the default policy (no environment override). Services accepting untrusted MosaicJSON or STAC inputs should construct `MosaicTiler` directly with `HttpAccessPolicy::strict()`.
 - Presigned query strings are redacted from mosaic errors and logs.

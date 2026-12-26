@@ -86,8 +86,7 @@ async fn point_preserves_alpha_when_independent_mask_takes_precedence() {
         .is_err());
 }
 
-#[tokio::test]
-async fn point_masks_infinite_nodata() {
+fn float_fixture(samples: [f32; 3], infinite_nodata: bool) -> Vec<u8> {
     // Append F32 tile payloads, preserving all existing directory positions.
     let mut bytes = world_fixture(0.0, Some([0, 10, 20]));
     let mut ifd = 8;
@@ -110,7 +109,7 @@ async fn point_masks_infinite_nodata() {
                 }
                 324 => tile_offsets = (if count == 1 { entry + 8 } else { value }, count),
                 325 => tile_byte_counts = if count == 1 { entry + 8 } else { value },
-                42113 => {
+                42113 if infinite_nodata => {
                     bytes[entry + 4..entry + 8].copy_from_slice(&4u32.to_le_bytes());
                     bytes[entry + 8..entry + 12].copy_from_slice(b"inf\0");
                 }
@@ -121,8 +120,8 @@ async fn point_masks_infinite_nodata() {
             let offset = u32_at(&bytes, tile_offsets.0 + 4 * tile) as usize;
             let len = u32_at(&bytes, tile_byte_counts + 4 * tile) as usize;
             let data: Vec<u8> = bytes[offset..offset + len]
-                .iter()
-                .flat_map(|&v| if v == 0 { f32::INFINITY } else { f32::from(v) }.to_le_bytes())
+                .chunks_exact(3)
+                .flat_map(|_| samples.into_iter().flat_map(f32::to_le_bytes))
                 .collect();
             let new_offset = bytes.len() as u32;
             bytes[tile_offsets.0 + 4 * tile..tile_offsets.0 + 4 * tile + 4]
@@ -133,6 +132,31 @@ async fn point_masks_infinite_nodata() {
         }
         ifd = u32_at(&bytes, ifd + 2 + 12 * entries) as usize;
     }
+    bytes
+}
+
+#[tokio::test]
+async fn point_keeps_float_samples_on_both_sides_of_nodata() {
+    let bytes = float_fixture([0., 5e-10, -5e-10], false);
+    let store = Arc::new(InMemory::new());
+    store
+        .put(&ObjectPath::from("near"), bytes.into())
+        .await
+        .unwrap();
+    let reader = CogReader::open_object_store(store, "near").await.unwrap();
+    for band in 1..=3 {
+        let value = reader
+            .point(-179., 89., reader.src_crs(), &[band])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.is_valid, band != 1);
+    }
+}
+
+#[tokio::test]
+async fn point_masks_infinite_nodata() {
+    let bytes = float_fixture([f32::INFINITY, 10., 20.], true);
     let store = Arc::new(InMemory::new());
     store
         .put(&ObjectPath::from("float"), bytes.into())

@@ -57,10 +57,12 @@ pub(crate) struct RasterPlan {
     rgb_luts: Arc<RgbLuts>,
 }
 
+type RgbLut = std::sync::OnceLock<[Vec<u8>; 3]>;
+
 #[derive(Debug, Default)]
 struct RgbLuts {
-    u8: std::sync::OnceLock<[Vec<u8>; 3]>,
-    u16: std::sync::OnceLock<[Vec<u8>; 3]>,
+    u8: RgbLut,
+    u16: RgbLut,
 }
 
 pub(crate) struct StatisticsResult {
@@ -397,7 +399,7 @@ impl RasterPlan {
     }
 
     pub(crate) fn resolve_samples(&self, values: &[Vec<f64>]) -> AgResult<StatisticsResult> {
-        use rayon::prelude::*;
+        use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
         Ok(StatisticsResult {
             stretch: Stretch::Resolved(
                 values
@@ -421,11 +423,11 @@ impl RasterPlan {
         image: &ImageData,
         nodata: Option<f64>,
         format: TileFormat,
+        transfers: &[Transfer],
     ) -> AgResult<Option<Bytes>> {
         if !matches!(self.colors, Colors::Rgb) || !self.gamma.is_empty() {
             return Ok(None);
         }
-        let transfers = self.stretch.transfers()?;
         if self.inputs.len() != 3 || !transfers.iter().all(|t| matches!(t, Transfer::Range(..))) {
             return Ok(None);
         }
@@ -437,44 +439,37 @@ impl RasterPlan {
             return Ok(None);
         };
         let bands = [r, g, b];
-        let lut = |size| {
-            std::array::from_fn(|b| {
-                (0..size)
-                    .map(|v| {
-                        quantize_u8(transfers[b].apply(v as f64, false).expect("range transfer"))
-                    })
-                    .collect()
-            })
-        };
         let rgba = match &image.pixels {
             PixelData::U8(a) => self.render_rgb_to_rgba(
                 a,
                 image.mask.as_ref(),
                 nodata,
                 &bands,
-                Some(self.rgb_luts.u8.get_or_init(|| lut(256))),
+                transfers,
+                Some((&self.rgb_luts.u8, 256)),
             ),
             PixelData::U16(a) => self.render_rgb_to_rgba(
                 a,
                 image.mask.as_ref(),
                 nodata,
                 &bands,
-                Some(self.rgb_luts.u16.get_or_init(|| lut(65536))),
+                transfers,
+                Some((&self.rgb_luts.u16, 65536)),
             ),
             PixelData::I16(a) => {
-                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, transfers, None)
             }
             PixelData::U32(a) => {
-                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, transfers, None)
             }
             PixelData::I32(a) => {
-                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, transfers, None)
             }
             PixelData::F32(a) => {
-                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, transfers, None)
             }
             PixelData::F64(a) => {
-                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, transfers, None)
             }
         };
         rgba.map(|rgba| encode(&rgba, format)).transpose()
@@ -486,7 +481,8 @@ impl RasterPlan {
         mask: Option<&Array2<bool>>,
         nodata: Option<f64>,
         bands: &[usize],
-        lut: Option<&[Vec<u8>; 3]>,
+        transfers: &[Transfer],
+        integer_lut: Option<(&RgbLut, usize)>,
     ) -> Option<Array3<u8>> {
         let views: [_; 3] = std::array::from_fn(|i| src.index_axis(Axis(0), bands[i]));
         let channels: [&[T]; 3] = [
@@ -498,7 +494,6 @@ impl RasterPlan {
             Some(m) => Some(m.as_slice()?),
             None => None,
         };
-        let transfers = self.stretch.transfers().ok()?;
         let ranges: [_; 3] = std::array::from_fn(|i| match transfers[i] {
             Transfer::Range(lo, hi) => (lo, hi, hi - lo, 255.0 / (hi - lo)),
             _ => unreachable!("RGB range fast path"),
@@ -511,6 +506,21 @@ impl RasterPlan {
         if alpha == 0 {
             return Some(rgba);
         }
+        // Native integers with a 0..255 range use a saturating cast. Delay
+        // table construction until we know this layout and range need it.
+        let lut = integer_lut.filter(|_| !is_u8_range).map(|(cache, size)| {
+            cache.get_or_init(|| {
+                std::array::from_fn(|b| {
+                    (0..size)
+                        .map(|v| {
+                            quantize_u8(
+                                transfers[b].apply(v as f64, false).expect("range transfer"),
+                            )
+                        })
+                        .collect()
+                })
+            })
+        });
         const CHUNK_PIXELS: usize = 16 * 1024;
         let render_chunk = |(chunk, out): (usize, &mut [u8])| {
             let start = chunk * CHUNK_PIXELS;
@@ -522,20 +532,19 @@ impl RasterPlan {
                 .zip(b)
                 .zip(out.chunks_exact_mut(4))
                 .enumerate();
-            // A LUT is supplied only for finite native U8/U16 samples.
-            if let Some(lut) = lut.filter(|_| nodata.is_none() && !self.mask_out_of_range) {
+            if integer_lut.is_some() && nodata.is_none() && !self.mask_out_of_range {
                 for (offset, (((&r, &g), &b), pixel)) in pixels {
                     if mask.is_some_and(|m| !m[start + offset]) {
                         continue;
                     }
-                    let rgb = if is_u8_range {
-                        [r.into() as u8, g.into() as u8, b.into() as u8]
-                    } else {
+                    let rgb = if let Some(lut) = lut {
                         [
                             lut[0][r.into() as usize],
                             lut[1][g.into() as usize],
                             lut[2][b.into() as usize],
                         ]
+                    } else {
+                        [r.into() as u8, g.into() as u8, b.into() as u8]
                     };
                     pixel[..3].copy_from_slice(&rgb);
                     pixel[3] = alpha;
@@ -560,7 +569,7 @@ impl RasterPlan {
                     continue;
                 }
                 for channel in 0..3 {
-                    pixel[channel] = if is_u8_range && lut.is_some() {
+                    pixel[channel] = if is_u8_range && integer_lut.is_some() {
                         // Integer samples with a 0..255 range need no table lookup.
                         values[channel] as u8
                     } else if let Some(lut) = lut {
@@ -576,8 +585,9 @@ impl RasterPlan {
         };
         let out = rgba.as_slice_mut()?;
         // Small tiles and LUT lookups do not amortize thread scheduling.
-        if lut.is_none() && out.len() >= 256 * 256 * 4 {
-            use rayon::prelude::*;
+        if integer_lut.is_none() && out.len() >= 256 * 256 * 4 {
+            use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+            use rayon::slice::ParallelSliceMut;
             out.par_chunks_mut(CHUNK_PIXELS * 4)
                 .enumerate()
                 .for_each(render_chunk);
@@ -621,7 +631,7 @@ impl RasterPlan {
                 "referenced source band does not exist",
             ));
         }
-        if let Some(bytes) = self.render_rgb_fast(image, nodata, format)? {
+        if let Some(bytes) = self.render_rgb_fast(image, nodata, format, transfers)? {
             return Ok(bytes);
         }
         let src = image.pixels.as_f64();
@@ -799,6 +809,11 @@ mod tests {
                 transform: crate::bounds::GeoTransform::from_gdal(&[0., 1., 0., 2., 0., -1.]),
                 nodata: None,
             };
+            let unbound = TileStyle::from_raster_query(&format!("{query}&method=minmax")).unwrap();
+            assert!(matches!(
+                render::render(&image, &compile(&unbound).unwrap()),
+                Err(AgError::Query { name, .. }) if name == "statistics"
+            ));
             for shape in [(1, 1), (3, 2), (2, 3)] {
                 image.mask = Some(Array2::from_elem(shape, true));
                 assert!(matches!(
@@ -1136,6 +1151,12 @@ mod tests {
                         assert_eq!(decode(plan.render(&image, nodata, TileFormat::Png).unwrap()),
                                 decode(generic.render(&image, nodata, TileFormat::Png).unwrap()),
                                 "range={range}, transparent={transparent}, opacity={opacity}, nodata={nodata:?}");
+                        if matches!(pixels, PixelData::U16(_)) {
+                            assert_eq!(plan.rgb_luts.u16.get().is_some(), range != "0,255");
+                        }
+                        if matches!(pixels, PixelData::U8(_)) {
+                            assert_eq!(plan.rgb_luts.u8.get().is_some(), range != "0,255");
+                        }
                     }
                 }
             }
@@ -1238,6 +1259,14 @@ mod tests {
         let style =
             TileStyle::from_raster_query("version=3.0&type=gray&expression=b2%2Fb1&method=minmax")
                 .unwrap();
+        let nested = TileStyle::from_raster_query(
+            "version=3.0&type=gray&expression=100%2Bb2%2F(1%2Fb1)&method=minmax",
+        )
+        .unwrap();
+        assert_eq!(
+            nested.raster.statistics_samples(&src, false),
+            [vec![100., 140.]]
+        );
         let plan = style.raster.resolve_statistics(&src, false).unwrap();
         let rgba = image::load_from_memory(&plan.render(&src, None, TileFormat::Png).unwrap())
             .unwrap()
@@ -1406,6 +1435,19 @@ mod tests {
             );
             style["raster:mosaic"]["stage"] = json!("before_channels");
             assert_eq!(render_sources(style, &[&[0., 1.], &[1., 1.]]), [0, 0, 0, 0]);
+        }
+
+        #[test]
+        fn first_falls_through_only_if_expression_runs_before_selection() {
+            let mut style = json!({
+                "version":"3.0", "extensions":[raster_style::MOSAIC_SCHEMA_URL],
+                "renderer":{"type":"gray","expression":"100+b1/(b2/(b2-b3))"},
+                "raster:mosaic":{"pixel_selection":"first","stage":"after_channels"}
+            });
+            let sources: &[&[f64]] = &[&[10., 20., 20.], &[10., 20., 10.]];
+            assert_eq!(render_sources(style.clone(), sources), [105, 105, 105, 255]);
+            style["raster:mosaic"]["stage"] = json!("before_channels");
+            assert_eq!(render_sources(style, sources), [0; 4]);
         }
 
         #[test]

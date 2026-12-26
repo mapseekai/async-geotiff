@@ -76,6 +76,7 @@ impl RequestLimiter {
         let context = RequestContext {
             _admission: Arc::new(permit),
             cancellation: RequestCancellation::default(),
+            caller_cancellation: options.cancellation.clone(),
             deadline,
             work_reservations: Vec::new(),
             work_admission: None,
@@ -152,6 +153,7 @@ pub struct RequestOptions {
 pub(crate) struct RequestContext {
     _admission: Arc<OwnedSemaphorePermit>,
     cancellation: RequestCancellation,
+    caller_cancellation: RequestCancellation,
     deadline: Instant,
     work_reservations: Vec<crate::work_budget::WorkReservation>,
     work_admission: Option<Arc<crate::work_budget::WorkAdmission>>,
@@ -198,7 +200,7 @@ impl RequestContext {
     }
 
     pub(crate) fn check(&self) -> AgResult<()> {
-        if self.cancellation.is_cancelled() {
+        if self.cancellation.is_cancelled() || self.caller_cancellation.is_cancelled() {
             return Err(AgError::Cancelled);
         }
         if Instant::now() >= self.deadline {
@@ -219,6 +221,28 @@ impl Drop for CancelOnDrop {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn caller_cancellation_is_visible_before_the_next_poll() {
+        let limiter = RequestLimiter::new(1);
+        let options = RequestOptions::default();
+        limiter
+            .run(Duration::from_secs(30), &options, |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!options.cancellation.is_cancelled());
+        let cancel = options.cancellation.clone();
+        let result = limiter
+            .run(Duration::from_secs(30), &options, |context| async move {
+                cancel.cancel();
+                assert!(matches!(context.check(), Err(AgError::Cancelled)));
+                RequestContext::run_blocking(Some(&context), || -> AgResult<()> {
+                    panic!("cancelled work must not start")
+                })
+            })
+            .await;
+        assert!(matches!(result, Err(AgError::Cancelled)));
+    }
 
     #[tokio::test]
     async fn cancelled_queued_job_does_not_run_its_work() {
@@ -284,6 +308,7 @@ mod tests {
         let request = RequestContext {
             _admission: Arc::new(limiter.0.clone().try_acquire_owned().unwrap()),
             cancellation: RequestCancellation::default(),
+            caller_cancellation: RequestCancellation::default(),
             deadline: Instant::now() + Duration::from_secs(1),
             work_reservations: Vec::new(),
             work_admission: None,
