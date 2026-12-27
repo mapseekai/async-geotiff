@@ -4,8 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>async-geotiff MapLibre example</title>
-    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css">
-    <script src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.23.0/dist/maplibre-gl.css">
     <style>
       html,
       body,
@@ -266,7 +265,8 @@
     <div class="status" id="status"></div>
 
     <script src="raster-style-params.js"></script>
-    <script>
+    <script type="module">
+      import * as maplibregl from "https://unpkg.com/maplibre-gl@6.23.0/dist/maplibre-gl.mjs";
       // Online COG tiles share a bounded server working-memory budget.
       // Queue images in the browser before they allocate server-side buffers.
       maplibregl.setMaxParallelImageRequests(2);

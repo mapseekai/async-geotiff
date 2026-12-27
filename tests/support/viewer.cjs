@@ -82,7 +82,14 @@ async function checkViewerScenario(viewer, {
     for (const [, attributes, inline] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
       const src = attributes.match(/\bsrc="([^"]+)"/)?.[1];
       if (!src) {
-        vm.runInContext(inline, context);
+        if (viewer === "maplibre" && attributes.includes('type="module"')) {
+          // The VM already provides the MapLibre stub in place of the CDN module.
+          const cdnImport = /^\s*import \* as maplibregl from "https:\/\/unpkg\.com\/maplibre-gl@[\d.]+\/dist\/maplibre-gl\.mjs";/;
+          assert.match(inline, cdnImport);
+          vm.runInContext(inline.replace(cdnImport, '"use strict";'), context);
+        } else {
+          vm.runInContext(inline, context);
+        }
         continue;
       }
       const url = new URL(src, location);
