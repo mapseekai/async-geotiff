@@ -11,6 +11,7 @@ const MOSAIC_SCHEMA = "https://mapseekai.github.io/raster-style/extensions/raste
 async function checkViewerScenario(viewer, {
   method = null,
   defaultStretch = "none",
+  last = "bounds",
   invalidFields = null,
   page = `http://test/${viewer}`,
   tileOrigin = "http://test"
@@ -63,7 +64,8 @@ async function checkViewerScenario(viewer, {
     getZoom() { return 2; }
     getSize() { return [256,256]; }
     getView() { return {fit() {}}; }
-    fitBounds() {} addControl() {} setPaintProperty() {}
+    fitBounds(bounds, options) { this.fit = {bounds, options, sources:requests.length}; }
+    addControl() {} setPaintProperty() {}
   }
   class Layer { setSource() {} setOpacity() {} }
   const context = {
@@ -116,12 +118,25 @@ async function checkViewerScenario(viewer, {
     call.resolve({ok:true,json:async()=>payload,headers:{get:name=>name === "x-raster-bands" ? bands ?? null : name === "x-raster-default-stretch" ? defaultStretch : null}});
   };
   assert.equal(requests.length,0,`${viewer}: raster fetched during bootstrap`);
-  maps.forEach(map=>map.emitLoad());
-  reply("/formats",[{value:"png",label:"PNG"},{value:"webp",label:"WEBP"}]); await flush();
+  const formats = () => reply("/formats",[{value:"png",label:"PNG"},{value:"webp",label:"WEBP"}]);
+  if (last !== "style") maps.forEach(map=>map.emitLoad());
+  if (last !== "formats") { formats(); await flush(); }
   assert.equal(requests.length,0,`${viewer}: format readiness started raster before dataset`);
   reply("/datasets",["single.tif"]); await flush();
   assert.equal(requests.length,0,`${viewer}: dataset list started raster before metadata`);
   reply("/bounds",[0,0,1,1],"1"); await flush();
+  if (last === "style") {
+    assert.equal(requests.length, 0, "must wait for map style before adding the source");
+    maps[0].emitLoad();
+  }
+  if (last === "formats") { formats(); await flush(); }
+  if (viewer === "maplibre") {
+    const map = maps[0];
+    assert.equal(map.fit.sources, 0, "fit the dataset before requesting tiles");
+    assert.equal(map.fit.options.animate, false, "avoid requests along a flight from the world view");
+    assert.deepEqual([...map.getSource("cog-raster").bounds], [0,0,1,1]);
+    assert.equal(requests.length, 1, "initial metadata must build a single raster source");
+  }
   assert.ok(requests.length > 0,`${viewer}: raster never started`);
   for (const url of requests) {
     const tileUrl = new URL(url);
@@ -238,6 +253,7 @@ async function checkViewerScenario(viewer, {
     const before = requests.length;
     vm.runInContext('controls.expression.value = "b1+10"; controls.rescale.value = "0,10000"; controls.pixelSelection.value = "highest"; controls.rankChannel.value = "1"; document.getElementById("style-form").requestSubmit()', context);
     assert.ok(requests.length > before, "MapLibre dropped Apply while tiles were loading");
+    assert.equal(maps[0].getSource("cog-raster").bounds, undefined, "mosaics must not inherit single-dataset bounds");
     const latestParams = new URL(requests.at(-1)).searchParams;
     assert.equal(latestParams.get("expression"), "b1+10");
     assert.equal(latestParams.get("rescale"), "0,10000");
@@ -255,6 +271,8 @@ module.exports = async function checkViewer(viewer) {
     await checkViewerScenario(viewer, {invalidFields});
   }
   if (viewer === "maplibre") {
+    await checkViewerScenario(viewer, {last:"style"});
+    await checkViewerScenario(viewer, {last:"formats"});
     await checkViewerScenario(viewer, {page: "http://test/"});
     const page = new URL("maplibre.html", examples);
     await checkViewerScenario(viewer, {page, tileOrigin: "http://127.0.0.1:8080"});
