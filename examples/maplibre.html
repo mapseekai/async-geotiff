@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>async-geotiff MapLibre example</title>
+    <link rel="modulepreload" href="https://unpkg.com/maplibre-gl@6.23.0/dist/maplibre-gl.mjs">
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.23.0/dist/maplibre-gl.css">
     <style>
       html,
@@ -262,10 +263,10 @@
         <a href="/leaflet" style="color:#2563eb;margin-left:8px">Leaflet</a>
       </span>
     </form>
-    <div class="status" id="status"></div>
+    <div class="status" id="status" role="status">Loading map…</div>
 
     <script src="raster-style-params.js"></script>
-    <script type="module">
+    <script type="module" onerror="document.getElementById('status').textContent = 'MapLibre failed to load. Open the viewer using the example server.'">
       import * as maplibregl from "https://unpkg.com/maplibre-gl@6.23.0/dist/maplibre-gl.mjs";
       // Online COG tiles share a bounded server working-memory budget.
       // Queue images in the browser before they allocate server-side buffers.
@@ -441,7 +442,7 @@
       // otherwise cached overview/child tiles keep the previous style on
       // zoom. The server handles `_v` separately from style parameters.
       let styleVersion = 0;
-      let rasterReady = false;
+      let datasetBounds = null;
       let styleReady = false;
 
       function tileUrl() {
@@ -516,7 +517,7 @@
 
       document.getElementById("style-form").addEventListener("submit", (event) => {
         event.preventDefault();
-        if (!rasterReady && !isMosaic()) return;
+        if (!datasetBounds && !isMosaic()) return;
         // Source loading must not block edits after the initial style is ready.
         if (!styleReady) return;
         styleVersion += 1;
@@ -534,6 +535,7 @@
         map.addSource("cog-raster", {
           type: "raster",
           tiles: [tileUrl()],
+          ...(isMosaic() ? {} : {bounds: datasetBounds}),
           tileSize: 256,
           minzoom: 0,
           maxzoom: 22,
@@ -561,6 +563,7 @@
           if (!resp.ok) return;
           const formats = await resp.json();
           if (!Array.isArray(formats) || formats.length === 0) return;
+          const previous = currentExt();
           controls.format.innerHTML = "";
           for (const fmt of formats) {
             const opt = document.createElement("option");
@@ -570,7 +573,7 @@
           }
           const hasWantedFormat = formats.some((f) => f.value === wanted);
           controls.format.value = hasWantedFormat ? wanted : "png";
-          document.getElementById("style-form").requestSubmit();
+          if (currentExt() !== previous) document.getElementById("style-form").requestSubmit();
         } catch (err) {
           console.warn("format list unavailable", err);
         }
@@ -586,9 +589,9 @@
       (async function loadDatasets() {
         try {
           const resp = await fetch(`${tileOrigin()}/datasets`);
-          if (!resp.ok) return;
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const names = await resp.json();
-          if (!Array.isArray(names)) return;
+          if (!Array.isArray(names)) throw new Error("invalid dataset list");
           const wanted = pageParams.get("dataset");
           controls.dataset.innerHTML = "";
           for (const name of names) {
@@ -604,6 +607,7 @@
             document.getElementById("style-form").requestSubmit();
           }
         } catch (err) {
+          if (!isMosaic()) controls.status.textContent = `Dataset list unavailable: ${err.message}`;
           console.warn("dataset list unavailable", err);
         }
       })();
@@ -614,8 +618,12 @@
           const r = await fetch(
             `${tileOrigin()}/bounds${ds ? `?dataset=${encodeURIComponent(ds)}` : ""}`
           );
-          if (!r.ok) return;
-          if (controls.dataset.value !== ds) return;
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const b = await r.json();
+          if (controls.dataset.value !== ds || isMosaic()) return;
+          if (!Array.isArray(b) || b.length !== 4 || !b.every(Number.isFinite)) {
+            throw new Error("invalid dataset bounds");
+          }
           const defaultStretch = r.headers.get("x-raster-default-stretch");
           if (automaticStretch && ["none", "minmax"].includes(defaultStretch)) {
             controls.stretch.value = defaultStretch;
@@ -632,18 +640,13 @@
             }
             rgbPresetPending = false;
           }
-          const b = await r.json();
-          if (Array.isArray(b) && b.length === 4 && b.every(Number.isFinite)) {
-            rasterReady = true;
-            map.fitBounds(
-              [
-                [b[0], b[1]],
-                [b[2], b[3]]
-              ],
-              { padding: 40, duration: 800 }
-            );
-          }
+          // Settle the camera before attaching the raster. Intermediate zooms
+          // would otherwise compete with the visible tiles for server capacity.
+          map.fitBounds([[b[0], b[1]], [b[2], b[3]]], {padding: 40, animate: false});
+          datasetBounds = b;
         } catch (err) {
+          if (controls.dataset.value !== ds || isMosaic()) return;
+          controls.status.textContent = `Dataset bounds unavailable: ${err.message}`;
           console.warn("dataset bounds unavailable", err);
         }
       }
@@ -651,7 +654,7 @@
 
       controls.basemap.addEventListener("change", applyBasemap);
       controls.dataset.addEventListener("change", async () => {
-        rasterReady = false;
+        datasetBounds = null;
         if (!isMosaic()) {
           rgbPresetPending = controls.bidx.value.replace(/\s/g, "") === "1,2,3";
           await flyToDataset();
@@ -662,7 +665,7 @@
       controls.mode.addEventListener("change", async () => {
         syncSourceUi();
         if (!isMosaic()) {
-          rasterReady = false;
+          datasetBounds = null;
           await flyToDataset();
         }
         document.getElementById("style-form").requestSubmit();
@@ -715,7 +718,6 @@
       });
 
       map.on("moveend", syncPermalink);
-      syncStatus();
     </script>
   </body>
 </html>

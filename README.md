@@ -55,6 +55,8 @@ Open one of the built-in viewers:
 - `http://127.0.0.1:8080/openlayers`
 - `http://127.0.0.1:8080/leaflet`
 
+The example server serves [MapLibre GL JS 6.23.0](examples/vendor/maplibre-gl/README.md) locally at both `/` and `/maplibre`. With the blank basemap and a local TIFF, the viewer needs no external network access. Opening `examples/maplibre.html` directly still uses unpkg.
+
 Default bind address is `127.0.0.1:8080`. Override with `ASYNC_GEOTIFF_BIND`:
 
 ```bash

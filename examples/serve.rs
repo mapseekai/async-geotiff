@@ -389,17 +389,59 @@ struct DefaultView {
     zoom: f64,
 }
 
+const MAPLIBRE_DIST: &str = "/maplibre-gl@6.23.0/dist";
+const MAPLIBRE_ASSETS: &[(&str, &str, &str)] = &[
+    (
+        "maplibre-gl.css",
+        "text/css",
+        include_str!("vendor/maplibre-gl/maplibre-gl.css"),
+    ),
+    (
+        "maplibre-gl.mjs",
+        "text/javascript",
+        include_str!("vendor/maplibre-gl/maplibre-gl.mjs"),
+    ),
+    (
+        "maplibre-gl-worker.mjs",
+        "text/javascript",
+        include_str!("vendor/maplibre-gl/maplibre-gl-worker.mjs"),
+    ),
+    (
+        "LICENSE.txt",
+        "text/plain",
+        include_str!("vendor/maplibre-gl/LICENSE.txt"),
+    ),
+];
+
 fn route_maplibre_viewer(app: Router, view: DefaultView, default_mosaic: bool) -> Router {
     let html = Html(Bytes::from(maplibre_viewer_html(view, default_mosaic)));
     let viewer = get(move || {
         let html = html.clone();
         async move { html }
     });
-    app.route("/", viewer.clone()).route("/maplibre", viewer)
+    let mut app = app.route("/", viewer.clone()).route("/maplibre", viewer);
+    // MapLibre resolves the worker relative to its ES module.
+    for &(name, mime, body) in MAPLIBRE_ASSETS {
+        app = app.route(
+            &format!("{MAPLIBRE_DIST}/{name}"),
+            get(move || async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    ],
+                    body,
+                )
+            }),
+        );
+    }
+    app
 }
 
 fn maplibre_viewer_html(view: DefaultView, default_mosaic: bool) -> String {
     include_str!("maplibre.html")
+        // Keep the CDN URLs for users opening the standalone HTML file.
+        .replace(&format!("https://unpkg.com{MAPLIBRE_DIST}"), MAPLIBRE_DIST)
         .replace(
             "__ASYNC_GEOTIFF_DEFAULT_CENTER__",
             &format!("{:.6},{:.6}", view.center_lon, view.center_lat),
@@ -569,6 +611,10 @@ mod tests {
         for (default_mosaic, mode) in [(true, "mosaic"), (false, "single")] {
             let expected = maplibre_viewer_html(view, default_mosaic);
             assert!(expected.contains(&format!("const SERVER_DEFAULT_MODE = \"{mode}\"")));
+            assert!(!expected.contains("unpkg.com"));
+            for ext in ["css", "mjs"] {
+                assert!(expected.contains(&format!("{MAPLIBRE_DIST}/maplibre-gl.{ext}")));
+            }
             let (base, task) =
                 serve_test_router(route_maplibre_viewer(Router::new(), view, default_mosaic)).await;
             for path in ["/", "/maplibre"] {
@@ -585,6 +631,34 @@ mod tests {
             }
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn maplibre_assets_load_from_the_viewer_origin() {
+        let view = DefaultView {
+            center_lon: 0.0,
+            center_lat: 0.0,
+            zoom: 2.0,
+        };
+        let (base, task) =
+            serve_test_router(route_maplibre_viewer(Router::new(), view, false)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (name, content_type) in [
+            ("maplibre-gl.css", "text/css"),
+            ("maplibre-gl.mjs", "text/javascript"),
+            ("maplibre-gl-worker.mjs", "text/javascript"),
+            ("LICENSE.txt", "text/plain"),
+        ] {
+            let response = client
+                .get(format!("{base}{MAPLIBRE_DIST}/{name}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+            assert!(!response.bytes().await.unwrap().is_empty());
+        }
+        task.abort();
     }
 
     #[cfg(feature = "stac")]

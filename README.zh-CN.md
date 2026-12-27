@@ -55,6 +55,8 @@ cargo run --release --example serve
 - `http://127.0.0.1:8080/openlayers`
 - `http://127.0.0.1:8080/leaflet`
 
+通过示例服务的 `/` 或 `/maplibre` 打开查看器时，[MapLibre GL JS 6.23.0](examples/vendor/maplibre-gl/README.md) 由本机提供。使用默认空白底图查看本地 TIFF 无需访问外网。直接打开 `examples/maplibre.html` 仍需从 unpkg 加载资源。
+
 默认监听 `127.0.0.1:8080`，可通过 `ASYNC_GEOTIFF_BIND` 修改：
 
 ```bash
