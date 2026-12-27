@@ -33,7 +33,7 @@ cargo build --no-default-features
 
 ## 文档站 {#documentation}
 
-构建 `website/` 需要 Go >= 1.27 和 Hugo Extended >= 0.165.0（`hugo version` 输出必须包含 `extended`）：
+构建 `website/` 需要 Go >= 1.27.4 和 Hugo Extended >= 0.169.0（`hugo version` 输出必须包含 `extended`）：
 
 ```bash
 go version

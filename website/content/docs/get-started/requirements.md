@@ -33,7 +33,7 @@ cargo build --no-default-features
 
 ## Documentation site {#documentation}
 
-Building `website/` requires Go >= 1.27 and Hugo Extended >= 0.165.0 (`hugo version` must include `extended`):
+Building `website/` requires Go >= 1.27.4 and Hugo Extended >= 0.169.0 (`hugo version` must include `extended`):
 
 ```bash
 go version

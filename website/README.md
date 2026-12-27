@@ -6,8 +6,8 @@ Bilingual Hugo Extended documentation site for `async-geotiff`, built with the [
 
 Requirements:
 
-- Go 1.27 or newer
-- Hugo Extended 0.165.0 or newer
+- Go 1.27.4 or newer
+- Hugo Extended 0.169.0 or newer
 
 ```bash
 cd website
@@ -18,7 +18,7 @@ Open <http://localhost:1313/> (English) or <http://localhost:1313/zh/> (Chinese)
 
 ## Production check
 
-To match CI, use Hugo Extended 0.165.0 (`hugo version`). See [`.github/workflows/docs.yml`](../.github/workflows/docs.yml).
+To match CI, use Hugo Extended 0.169.0 (`hugo version`). See [`.github/workflows/docs.yml`](../.github/workflows/docs.yml).
 
 ```bash
 cd website
