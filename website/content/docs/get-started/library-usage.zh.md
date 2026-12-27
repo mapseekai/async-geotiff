@@ -15,7 +15,7 @@ cd async-geotiff-demo
 
 ```toml
 [dependencies]
-async-geotiff = "0.14.2"
+async-geotiff = "0.15.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

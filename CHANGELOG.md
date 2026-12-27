@@ -10,6 +10,8 @@ called out explicitly under a **⚠️ BREAKING** marker.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-27
+
 ### Fixed
 
 - Keep mosaic statistics and tile reads on the same asset snapshots. Invalidate
@@ -28,6 +30,8 @@ called out explicitly under a **⚠️ BREAKING** marker.
 
 - **⚠️ BREAKING** Pin `object_store` to 0.14.2 for Rust 1.92 consumers.
   Downstream manifests requiring 0.14.3 must adjust that constraint.
+- Update the locked `pin-project-lite` dependency from the yanked 0.2.17
+  to 0.2.19.
 
 ### Deprecated
 
@@ -615,7 +619,9 @@ called out explicitly under a **⚠️ BREAKING** marker.
 - PNG output; example axum server with MapLibre / OpenLayers / Leaflet
   viewers and a local `data/*.tif` dataset picker.
 
-[Unreleased]: https://github.com/mapseekai/async-geotiff/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/mapseekai/async-geotiff/compare/v0.15.0...HEAD
+
+[0.15.0]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.15.0
 
 [0.14.2]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.14.2
 

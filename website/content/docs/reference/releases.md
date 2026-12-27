@@ -1,6 +1,6 @@
 ---
 title: Releases and crates.io
-description: Crate package contents, pre-release verification commands, publication steps, and 0.13 to 0.14 upgrade notes.
+description: Crate package contents, pre-release verification commands, publication steps, and upgrade notes for 0.14 and 0.15.
 weight: 40
 ---
 
@@ -33,8 +33,8 @@ The `.crate` archive is written under `target/package/`. Add `--allow-dirty` onl
 Commit the release changes and push the matching tag:
 
 ```sh
-git tag v0.14.2
-git push origin main v0.14.2
+git tag v0.15.0
+git push origin main v0.15.0
 ```
 
 - **GitHub Release and docs:** The `Release` workflow verifies the tag against `Cargo.toml`, installs native dependencies, runs tests, builds the `.crate` archive, attaches it to a GitHub Release, and triggers Cloudflare Pages deployment of the exact commit's documentation. Pushing a tag alone does not upload to crates.io.
@@ -48,6 +48,12 @@ cargo +stable publish --locked
 - **crates.io upload (GitHub Actions):** Set the repository secret `CARGO_REGISTRY_TOKEN`, dispatch the `Release` workflow on the matching version tag with `publish_to_crates_io` enabled. Never place tokens in commands, logs, or committed files.
 
 Published crate versions are immutable; verify archive contents and version numbers before uploading. See the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html).
+
+## Upgrade from 0.14 to 0.15 {#migration-015}
+
+- Rust 1.92 remains the minimum version. If your application passes `object_store` types across the crate boundary, align your dependency with `object_store = "=0.14.2"`. A requirement for 0.14.3 conflicts with this release.
+- Replace the deprecated `CogReader::open_with_reader` with `CogReader::open_object_store` when you have a store and path. For an opaque reader, select `SnapshotPolicy::AssumeImmutable` on the builder only if the bytes cannot change.
+- Check tile caches that reuse rendered output across releases. Pixels near NoData, interpolated values, and expressions with invalid intermediate results can change. A tile entirely outside the source now returns `None` even when its interpolation halo touches the source. A covered tile with no valid pixels remains transparent.
 
 ## Upgrade from 0.13 to 0.14 {#migration}
 

@@ -1,6 +1,6 @@
 ---
 title: 版本发布与 crates.io
-description: async-geotiff 的打包范围、发布前验证命令、发布流程以及 0.13 到 0.14 升级要点。
+description: async-geotiff 的打包范围、发布前验证命令、发布流程以及 0.14 和 0.15 的升级要点。
 weight: 40
 ---
 
@@ -33,8 +33,8 @@ cargo +stable publish --dry-run --locked
 提交发布变更并推送与版本号一致的标签：
 
 ```sh
-git tag v0.14.2
-git push origin main v0.14.2
+git tag v0.15.0
+git push origin main v0.15.0
 ```
 
 - **GitHub Release 与文档部署：** `Release` workflow 会核对标签与 `Cargo.toml` 版本号、安装原生依赖、运行测试、生成 `.crate` 归档并附加到 GitHub Release，随后触发 Cloudflare Pages 部署该精确提交的文档。仅推送标签不会上传到 crates.io。
@@ -48,6 +48,12 @@ cargo +stable publish --locked
 - **crates.io 发布（GitHub Actions）：** 配置仓库 secret `CARGO_REGISTRY_TOKEN`，在对应版本标签上手动触发 `Release` workflow 并勾选 `publish_to_crates_io`。严禁将 token 写入命令行参数、日志或提交文件。
 
 已发布版本不可覆盖，上传前需确认归档内容与版本号。详见 [Cargo 发布指南](https://doc.rust-lang.org/cargo/reference/publishing.html)。
+
+## 从 0.14 升级到 0.15 {#migration-015}
+
+- 最低 Rust 版本仍为 1.92。应用若与本库交换 `object_store` 类型，请将直接依赖对齐到 `object_store = "=0.14.2"`。强制指定 0.14.3 的约束与本版本冲突。
+- `CogReader::open_with_reader` 已弃用。有对象存储和路径时请改用 `CogReader::open_object_store`。使用不透明 reader 时，只有能保证内容不可变，才能在构造器中显式选择 `SnapshotPolicy::AssumeImmutable`。
+- 跨版本复用渲染结果时请检查瓦片缓存。接近 NoData 的值、插值结果和中间计算无效的表达式可能产生不同像元。完全位于数据域外的瓦片即使插值扩边触及数据也返回 `None`。域内全无效的瓦片仍为透明图像。
 
 ## 从 0.13 升级到 0.14 {#migration}
 

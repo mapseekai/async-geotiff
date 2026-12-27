@@ -23,14 +23,14 @@ Prefer `CogReader::open_object_store` for versioned reads. The deprecated `CogRe
 
 ```toml
 [dependencies]
-async-geotiff = "0.14.2"
+async-geotiff = "0.15.0"
 ```
 
 Default features enable `proj` and `mosaic`. To omit system `libproj` while keeping mosaics:
 
 ```toml
 [dependencies]
-async-geotiff = { version = "0.14.2", default-features = false, features = ["mosaic"] }
+async-geotiff = { version = "0.15.0", default-features = false, features = ["mosaic"] }
 ```
 
 HTTP serving lives only in `examples/serve.rs`; the library does not depend on Axum. Downstream code uses `CogReader`, `Tiler`, or `MosaicTiler` directly. When reading multiple sources, clone one `BlockCache` handle and assign each reader a distinct `source_id` so all readers share one decoded-block byte budget.
