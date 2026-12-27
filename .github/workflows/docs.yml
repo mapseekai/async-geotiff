@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  HUGO_VERSION: 0.165.0
+  HUGO_VERSION: 0.169.0
   GOWORK: off
   HUGO_MODULE_WORKSPACE: off
   HUGO_CACHEDIR: ${{ github.workspace }}/website/.hugo_cache
