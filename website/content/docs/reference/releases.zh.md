@@ -37,7 +37,8 @@ git tag v0.15.0
 git push origin main v0.15.0
 ```
 
-- **GitHub Release 与文档部署：** `Release` workflow 会核对标签与 `Cargo.toml` 版本号、安装原生依赖、运行测试、生成 `.crate` 归档并附加到 GitHub Release，随后触发 Cloudflare Pages 部署该精确提交的文档。仅推送标签不会上传到 crates.io。
+- `Release` 工作流会核对标签与 `Cargo.toml` 版本号、安装原生依赖、运行测试，生成 `.crate` 归档并附加到 GitHub Release。仅推送标签不会上传到 crates.io。
+- `Build documentation` 工作流独立构建文档，并将生成的站点作为 `async-geotiff-docs` 制品上传。发布版本不会部署文档站。
 - **crates.io 发布（CLI）：** 使用已验证邮箱的 crates.io 账号及具备发布权限的 token：
 
 ```sh

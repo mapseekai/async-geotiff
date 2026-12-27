@@ -1,5 +1,5 @@
 title: &siteTitle async-geotiff
-baseURL: https://async-geotiff.pages.dev/
+baseURL: /
 defaultContentLanguage: en
 enableGitInfo: true
 enableRobotsTXT: true

@@ -37,7 +37,8 @@ git tag v0.15.0
 git push origin main v0.15.0
 ```
 
-- **GitHub Release and docs:** The `Release` workflow verifies the tag against `Cargo.toml`, installs native dependencies, runs tests, builds the `.crate` archive, attaches it to a GitHub Release, and triggers Cloudflare Pages deployment of the exact commit's documentation. Pushing a tag alone does not upload to crates.io.
+- The `Release` workflow verifies the tag against `Cargo.toml`, installs native dependencies, runs tests and attaches the `.crate` archive to the GitHub Release. Pushing a tag alone does not upload to crates.io.
+- The separate `Build documentation` workflow uploads the generated site as the `async-geotiff-docs` artifact. Publishing a release does not deploy the site.
 - **crates.io upload (CLI):** Using a crates.io account with a verified email and a publish-scoped token:
 
 ```sh
