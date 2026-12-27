@@ -348,48 +348,7 @@ pub fn parse_embedded_stats(
     max_sample_values: Option<&[u16]>,
     band_count: usize,
 ) -> Option<DatasetStats> {
-    fn parse_xml_items(xml: &str) -> Vec<(String, usize, String)> {
-        use quick_xml::events::Event;
-
-        let mut reader = quick_xml::Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
-        let mut out = Vec::new();
-        let mut current: Option<(String, usize)> = None;
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) if e.name().as_ref() == b"Item" => {
-                    let mut name = String::new();
-                    let mut sample = 0usize;
-                    for attr in e.attributes().flatten() {
-                        let Ok(value) = attr.decode_and_unescape_value(reader.decoder()) else {
-                            continue;
-                        };
-                        match attr.key.as_ref() {
-                            b"name" => name = value.into_owned(),
-                            b"sample" => sample = value.parse().unwrap_or(0),
-                            _ => {}
-                        }
-                    }
-                    current = (!name.is_empty()).then_some((name, sample));
-                }
-                Ok(Event::Text(e)) => {
-                    if let Some((name, sample)) = current.take() {
-                        if let Ok(value) = e.decode() {
-                            out.push((name, sample, value.trim().to_string()));
-                        }
-                    }
-                }
-                Ok(Event::End(e)) if e.name().as_ref() == b"Item" => {
-                    current = None;
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => break,
-                _ => {}
-            }
-        }
-        out
-    }
+    use super::scale_offset::parse_xml_items;
 
     let parsed = gdal_metadata.map(parse_xml_items).unwrap_or_default();
     let get = |name: &str, b: usize| -> Option<f64> {
